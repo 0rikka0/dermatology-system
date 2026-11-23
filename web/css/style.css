@@ -1759,7 +1759,8 @@ textarea.form-control {
   font-size: 12px;
   color: var(--text-muted);
   white-space: nowrap;
-  width: 60px;
+  min-width: 60px;
+  width: auto;
   flex-shrink: 0;
 }
 

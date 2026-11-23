@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>皮肤病理报告系统</title>
-  <link rel="stylesheet" href="css/style.css?v=2.6">
+  <link rel="stylesheet" href="css/style.css?v=2.7">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🔬</text></svg>">
 </head>
 <body>
@@ -348,16 +348,38 @@
                 <input type="date" id="making-filter-sub-date" class="form-control" style="font-size: 13px; padding: 4px 8px;">
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-making-sub-all" style="white-space: nowrap; padding: 4px 8px;">全部</button>
               </div>
+              <div style="display: flex; gap: 6px; align-items: center; margin-bottom: 6px;">
+                <label style="font-size: 12px; color: var(--text-muted); width: 54px; flex-shrink: 0;">状态筛选</label>
+                <select id="making-filter-progress" class="form-control" style="font-size: 12.5px; padding: 4px 6px; flex: 1; min-width: 0;" title="按制作与归档进度筛选">
+                  <option value="ALL">全部进度</option>
+                  <option value="UNSAVED">未录入</option>
+                  <option value="SAVED_UNARCHIVED">已保存未归档</option>
+                  <option value="REARCHIVE">需重新归档</option>
+                  <option value="ARCHIVED">已归档</option>
+                  <option value="EXTERNAL_MOD">Word已外改</option>
+                </select>
+                <select id="making-filter-flag" class="form-control" style="font-size: 12.5px; padding: 4px 6px; flex: 1; min-width: 0;" title="按审核与特殊标记筛选">
+                  <option value="ALL">全部标记</option>
+                  <option value="NORMAL">普通</option>
+                  <option value="PENDING">待审核</option>
+                  <option value="RECUT">待重切</option>
+                  <option value="IHC">免疫组化</option>
+                  <option value="APPROVED">已完成审核</option>
+                </select>
+              </div>
               <div style="display: flex; gap: 6px;">
                 <input type="text" id="making-filter-keyword" class="form-control" placeholder="按姓名/病理号搜索..." style="font-size: 13px; padding: 4px 8px;">
                 <button type="button" class="btn btn-primary btn-sm" id="btn-making-search" style="padding: 4px 10px;">🔍</button>
               </div>
             </div>
 
-            <!-- Scrollable list of patients -->
-            <div class="making-batch-actions">
+            <!-- Batch Archive Buttons -->
+            <div class="making-batch-actions" style="display: flex; flex-direction: column; gap: 6px;">
               <button type="button" class="btn btn-success btn-sm" id="btn-making-batch-archive-today" style="width: 100%; font-weight: 600;">
                 📦 一键归档今日已保存未归档报告
+              </button>
+              <button type="button" class="btn btn-success btn-sm" id="btn-making-batch-archive-all" style="width: 100%; font-weight: 600; background: #0f766e; border-color: #0f766e;">
+                📦 一键归档所有未归档的报告
               </button>
             </div>
 
@@ -551,10 +573,17 @@
 
           <div class="card-body" style="padding: 12px; display: flex; flex-direction: column; gap: 10px;">
             <div class="making-filter-box">
-              <label class="custom-checkbox-label" style="margin-bottom: 6px;">
-                <input type="checkbox" id="review-show-approved-toggle">
-                <span class="checkbox-text" style="font-size: 13px;">显示【完成审核】患者</span>
-              </label>
+              <div style="display: flex; gap: 6px; align-items: center; margin-bottom: 6px;">
+                <label style="font-size: 12px; color: var(--text-muted); width: 54px; flex-shrink: 0;">患者筛选</label>
+                <select id="review-filter-status" class="form-control" style="font-size: 12.5px; padding: 4px 8px;">
+                  <option value="pending" selected>待审核患者</option>
+                  <option value="recut">待重切患者</option>
+                  <option value="pending_all">待审核与待重切</option>
+                  <option value="approved_unarchived">已审核未归档患者</option>
+                  <option value="approved_archived">已审核已归档患者</option>
+                  <option value="all">全部审核相关患者</option>
+                </select>
+              </div>
               <div style="display: flex; gap: 6px; align-items: center; margin-bottom: 6px;">
                 <label style="font-size: 12px; color: var(--text-muted); width: 54px; flex-shrink: 0;">报告日期</label>
                 <input type="date" id="review-filter-report-date" class="form-control" style="font-size: 13px; padding: 4px 8px;">
@@ -983,10 +1012,13 @@
                   <label class="custom-checkbox-label"><input type="checkbox" class="output-reg-pfx-chk" value="T" checked><span class="checkbox-text" style="font-size: 12px;">特殊(T)</span></label>
                 </div>
               </div>
+              <div class="output-filter-row" style="flex-wrap: wrap;">
+                <label class="custom-checkbox-label"><input type="checkbox" id="output-reg-include-rearchive"><span class="checkbox-text" style="font-size: 12px;">显示需重新归档报告</span></label>
+              </div>
               <div style="display: flex; gap: 8px;">
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-output-reg-query" style="white-space: nowrap;">🔍 筛选</button>
                 <button type="button" class="btn btn-primary btn-sm" id="btn-output-reg-print-today" style="flex: 1; white-space: nowrap;">
-                  🖨️ 一键打印今日已归档报告 (第1页)
+                  🖨️ 一键打印列表中的所有报告 (第1页)
                 </button>
               </div>
             </div>
@@ -1021,6 +1053,15 @@
                 <button type="button" class="btn btn-secondary btn-sm output-quick-btn" id="btn-output-spec-rep-all">全部</button>
               </div>
               <div class="output-filter-row" style="flex-wrap: wrap;">
+                <label class="output-filter-label">完成审核日期:</label>
+                <input type="date" id="output-spec-review-start" class="form-control output-date-input">
+                <span style="color: var(--text-muted); font-size: 12px;">至</span>
+                <input type="date" id="output-spec-review-end" class="form-control output-date-input">
+                <button type="button" class="btn btn-secondary btn-sm output-quick-btn" id="btn-output-spec-rev-today">今日</button>
+                <button type="button" class="btn btn-secondary btn-sm output-quick-btn" id="btn-output-spec-rev-week">本周</button>
+                <button type="button" class="btn btn-secondary btn-sm output-quick-btn" id="btn-output-spec-rev-all">全部</button>
+              </div>
+              <div class="output-filter-row" style="flex-wrap: wrap;">
                 <label class="output-filter-label">送检日期:</label>
                 <input type="date" id="output-spec-sub-start" class="form-control output-date-input">
                 <span style="color: var(--text-muted); font-size: 12px;">至</span>
@@ -1037,10 +1078,13 @@
                   <label class="custom-checkbox-label"><input type="checkbox" class="output-spec-pfx-chk" value="T" checked><span class="checkbox-text" style="font-size: 12px;">特殊(T)</span></label>
                 </div>
               </div>
+              <div class="output-filter-row" style="flex-wrap: wrap;">
+                <label class="custom-checkbox-label"><input type="checkbox" id="output-spec-include-rearchive"><span class="checkbox-text" style="font-size: 12px;">显示需重新归档报告</span></label>
+              </div>
               <div style="display: flex; gap: 8px;">
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-output-spec-query" style="white-space: nowrap;">🔍 筛选</button>
                 <button type="button" class="btn btn-primary btn-sm" id="btn-output-spec-print-today" style="flex: 1; white-space: nowrap; background: #0284c7; border-color: #0284c7;">
-                  🖨️ 一键打印今日已归档报告 (第1页)
+                  🖨️ 一键打印列表中的所有报告 (第1页)
                 </button>
               </div>
             </div>
@@ -1075,6 +1119,15 @@
                 <button type="button" class="btn btn-secondary btn-sm output-quick-btn" id="btn-output-ihc-rep-all">全部</button>
               </div>
               <div class="output-filter-row" style="flex-wrap: wrap;">
+                <label class="output-filter-label">组化生成日期:</label>
+                <input type="date" id="output-ihc-gen-start" class="form-control output-date-input" title="免疫组化报告生成日期（点击创建免疫组化报告时记录）">
+                <span style="color: var(--text-muted); font-size: 12px;">至</span>
+                <input type="date" id="output-ihc-gen-end" class="form-control output-date-input" title="免疫组化报告生成日期（点击创建免疫组化报告时记录）">
+                <button type="button" class="btn btn-secondary btn-sm output-quick-btn" id="btn-output-ihc-gen-today">今日</button>
+                <button type="button" class="btn btn-secondary btn-sm output-quick-btn" id="btn-output-ihc-gen-week">本周</button>
+                <button type="button" class="btn btn-secondary btn-sm output-quick-btn" id="btn-output-ihc-gen-all">全部</button>
+              </div>
+              <div class="output-filter-row" style="flex-wrap: wrap;">
                 <label class="output-filter-label">送检日期:</label>
                 <input type="date" id="output-ihc-sub-start" class="form-control output-date-input">
                 <span style="color: var(--text-muted); font-size: 12px;">至</span>
@@ -1091,10 +1144,13 @@
                   <label class="custom-checkbox-label"><input type="checkbox" class="output-ihc-pfx-chk" value="T" checked><span class="checkbox-text" style="font-size: 12px;">特殊(T)</span></label>
                 </div>
               </div>
+              <div class="output-filter-row" style="flex-wrap: wrap;">
+                <label class="custom-checkbox-label"><input type="checkbox" id="output-ihc-include-rearchive"><span class="checkbox-text" style="font-size: 12px;">显示需重新归档报告</span></label>
+              </div>
               <div style="display: flex; gap: 8px;">
                 <button type="button" class="btn btn-secondary btn-sm" id="btn-output-ihc-query" style="white-space: nowrap;">🔍 筛选</button>
                 <button type="button" class="btn btn-primary btn-sm" id="btn-output-ihc-print-today" style="flex: 1; white-space: nowrap; background: #7c3aed; border-color: #7c3aed;">
-                  🖨️ 一键打印今日已归档报告 (第1页)
+                  🖨️ 一键打印列表中的所有报告 (第1页)
                 </button>
               </div>
             </div>
@@ -1685,6 +1741,6 @@
   <div class="toast-container" id="toast-container"></div>
 
   <!-- Main JavaScript Logic -->
-  <script src="js/app.js?v=2.10"></script>
+  <script src="js/app.js?v=2.12"></script>
 </body>
 </html>

@@ -45,6 +45,9 @@ CREATE TABLE IF NOT EXISTS patients (
     archive_dir TEXT DEFAULT '',
     clinical_photo_dir TEXT DEFAULT '',
     doc_sync_meta TEXT DEFAULT '{}',
+    review_completed_date TEXT DEFAULT '',
+    review_completed_date_raw TEXT DEFAULT '',
+    approved_from_status TEXT DEFAULT '',
     created_at TEXT DEFAULT '',
     updated_at TEXT DEFAULT ''
 );
@@ -58,6 +61,7 @@ CREATE INDEX IF NOT EXISTS idx_patients_created ON patients(created_at);
 CREATE INDEX IF NOT EXISTS idx_patients_rep_date ON patients(report_date_raw);
 CREATE INDEX IF NOT EXISTS idx_patients_review ON patients(review_status);
 CREATE INDEX IF NOT EXISTS idx_patients_archived ON patients(archived);
+CREATE INDEX IF NOT EXISTS idx_patients_rev_comp_date ON patients(review_completed_date_raw);
 """
 
 CREATE_IHC_TABLE_SQL = """
@@ -73,6 +77,8 @@ CREATE TABLE IF NOT EXISTS ihc_reports (
     review_doctor TEXT DEFAULT '',
     report_date TEXT DEFAULT '',
     report_date_raw TEXT DEFAULT '',
+    ihc_created_date TEXT DEFAULT '',
+    ihc_created_date_raw TEXT DEFAULT '',
     microscopic_desc TEXT DEFAULT '',
     pathology_diag TEXT DEFAULT '',
     selected_images TEXT DEFAULT '[]',
@@ -84,7 +90,11 @@ CREATE TABLE IF NOT EXISTS ihc_reports (
     created_at TEXT DEFAULT '',
     updated_at TEXT DEFAULT ''
 );
+"""
+
+CREATE_IHC_INDEX_SQL = """
 CREATE INDEX IF NOT EXISTS idx_ihc_rep_date ON ihc_reports(report_date_raw);
+CREATE INDEX IF NOT EXISTS idx_ihc_created_date ON ihc_reports(ihc_created_date_raw);
 CREATE INDEX IF NOT EXISTS idx_ihc_archived ON ihc_reports(archived);
 """
 
@@ -181,10 +191,9 @@ def init_db(db_path):
         except Exception:
             pass
         cursor.execute(CREATE_TABLE_SQL)
-        cursor.executescript(CREATE_INDEX_SQL)
-        cursor.executescript(CREATE_IHC_TABLE_SQL)
+        cursor.execute(CREATE_IHC_TABLE_SQL)
         
-        # Check and migrate columns if upgrading existing db
+        # Check and migrate columns before creating indexes on newly added columns
         cursor.execute("PRAGMA table_info(patients)")
         existing_cols = {row["name"] for row in cursor.fetchall()}
         
@@ -202,18 +211,44 @@ def init_db(db_path):
             ("archived", "INTEGER DEFAULT 0"),
             ("archive_dir", "TEXT DEFAULT ''"),
             ("clinical_photo_dir", "TEXT DEFAULT ''"),
-            ("doc_sync_meta", "TEXT DEFAULT '{}'")
+            ("doc_sync_meta", "TEXT DEFAULT '{}'"),
+            ("review_completed_date", "TEXT DEFAULT ''"),
+            ("review_completed_date_raw", "TEXT DEFAULT ''"),
+            ("approved_from_status", "TEXT DEFAULT ''")
         ]
         
         for col_name, col_type in new_columns:
             if col_name not in existing_cols:
                 cursor.execute(f"ALTER TABLE patients ADD COLUMN {col_name} {col_type}")
 
+        # Fix historical records stuck with review_status='完成审核' while is_needs_recut/is_pending_review remained 1
+        cursor.execute("""
+            UPDATE patients
+            SET approved_from_status = CASE
+                    WHEN COALESCE(approved_from_status, '') != '' THEN approved_from_status
+                    WHEN is_pending_review = 1 AND is_needs_recut = 1 THEN '待审核/重切'
+                    WHEN is_needs_recut = 1 THEN '重切'
+                    WHEN is_pending_review = 1 THEN '待审核'
+                    ELSE ''
+                END,
+                is_pending_review = 0,
+                is_needs_recut = 0
+            WHERE review_status = '完成审核' AND (is_pending_review = 1 OR is_needs_recut = 1)
+        """)
+
         cursor.execute("PRAGMA table_info(ihc_reports)")
         ihc_cols = {row["name"] for row in cursor.fetchall()}
-        if "doc_sync_meta" not in ihc_cols:
-            cursor.execute("ALTER TABLE ihc_reports ADD COLUMN doc_sync_meta TEXT DEFAULT '{}'")
-                
+        for col_name, col_type in [
+            ("doc_sync_meta", "TEXT DEFAULT '{}'"),
+            ("ihc_created_date", "TEXT DEFAULT ''"),
+            ("ihc_created_date_raw", "TEXT DEFAULT ''")
+        ]:
+            if col_name not in ihc_cols:
+                cursor.execute(f"ALTER TABLE ihc_reports ADD COLUMN {col_name} {col_type}")
+
+        conn.commit()
+        cursor.executescript(CREATE_INDEX_SQL)
+        cursor.executescript(CREATE_IHC_INDEX_SQL)
         conn.commit()
 
 def build_review_status(is_pending=False, is_ihc=False, is_recut=False, fallback="未审核"):
@@ -562,6 +597,9 @@ def update_patient_report_making(db_path, pathology_no, data):
                 review_doctor = coalesce(nullif(?, ''), review_doctor),
                 report_date = coalesce(nullif(?, ''), report_date),
                 report_date_raw = coalesce(nullif(?, ''), report_date_raw),
+                review_completed_date = CASE WHEN ? = '完成审核' THEN review_completed_date ELSE '' END,
+                review_completed_date_raw = CASE WHEN ? = '完成审核' THEN review_completed_date_raw ELSE '' END,
+                approved_from_status = CASE WHEN ? = '完成审核' THEN approved_from_status ELSE '' END,
                 updated_at = ?
             WHERE pathology_no = ?
         """, (
@@ -578,11 +616,30 @@ def update_patient_report_making(db_path, pathology_no, data):
             data.get("review_doctor", "").strip(),
             rep_date,
             rep_date_raw,
+            rev_status,
+            rev_status,
+            rev_status,
             now_str,
             p_no
         ))
         conn.commit()
     return get_patient(db_path, p_no)
+
+def _format_cn_and_raw_date(date_raw=None):
+    """Format an optional YYYY-MM-DD / YYYY年M月D日 string (or today) into (YYYY年MM月DD日, YYYY-MM-DD)."""
+    s = str(date_raw or "").strip()
+    if s:
+        m = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$", s)
+        if m:
+            y, mo, d = m.groups()
+            return f"{y}年{int(mo):02d}月{int(d):02d}日", f"{y}-{int(mo):02d}-{int(d):02d}"
+        m_cn = re.match(r"^(\d{4})年(\d{1,2})月(\d{1,2})日?$", s)
+        if m_cn:
+            y, mo, d = m_cn.groups()
+            return f"{y}年{int(mo):02d}月{int(d):02d}日", f"{y}-{int(mo):02d}-{int(d):02d}"
+    now = datetime.now()
+    return now.strftime("%Y年%m月%d日"), now.strftime("%Y-%m-%d")
+
 
 def update_patient_status(db_path, pathology_no, review_status=None, archived=None):
     """
@@ -598,8 +655,26 @@ def update_patient_status(db_path, pathology_no, review_status=None, archived=No
     new_arch = int(archived) if archived is not None else existing.get("archived", 0)
 
     is_pending = 1 if "待审核" in new_rev else 0
-    is_ihc = 1 if "免疫组化" in new_rev else 0
+    is_ihc = 1 if ("免疫组化" in new_rev or (new_rev == "完成审核" and existing.get("is_needs_ihc") == 1)) else 0
     is_recut = 1 if "重切" in new_rev else 0
+
+    comp_cn = existing.get("review_completed_date", "") or ""
+    comp_raw = existing.get("review_completed_date_raw", "") or ""
+    from_st = existing.get("approved_from_status", "") or ""
+    if new_rev == "完成审核":
+        is_pending = 0
+        is_recut = 0
+        if not comp_raw:
+            comp_cn, comp_raw = _format_cn_and_raw_date()
+        if not from_st and existing.get("review_status") != "完成审核":
+            old_rev = str(existing.get("review_status") or "")
+            old_p = (existing.get("is_pending_review") == 1) or ("待审核" in old_rev)
+            old_r = (existing.get("is_needs_recut") == 1) or ("重切" in old_rev)
+            from_st = build_review_status(old_p, False, old_r, fallback="待审核")
+    else:
+        comp_cn = ""
+        comp_raw = ""
+        from_st = ""
 
     with get_connection(db_path) as conn:
         cursor = conn.cursor()
@@ -610,9 +685,12 @@ def update_patient_status(db_path, pathology_no, review_status=None, archived=No
                 is_pending_review = ?,
                 is_needs_ihc = ?,
                 is_needs_recut = ?,
+                review_completed_date = ?,
+                review_completed_date_raw = ?,
+                approved_from_status = ?,
                 updated_at = ?
             WHERE pathology_no = ?
-        """, (new_rev, new_arch, is_pending, is_ihc, is_recut, now_str, p_no))
+        """, (new_rev, new_arch, is_pending, is_ihc, is_recut, comp_cn, comp_raw, from_st, now_str, p_no))
         conn.commit()
     return get_patient(db_path, p_no)
 
@@ -647,19 +725,36 @@ def mark_patient_archived(db_path, pathology_no, archive_dir):
         conn.commit()
     return get_patient(db_path, p_no)
 
-def mark_patient_approved(db_path, pathology_no):
-    """Mark patient review as complete (完成审核)."""
+def mark_patient_approved(db_path, pathology_no, completed_date_raw=None):
+    """Mark patient review as complete (完成审核), clearing both pending & recut flags and recording completion date."""
     p_no = pathology_no.strip().upper()
+    existing = get_patient(db_path, p_no)
+    if not existing:
+        return None
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    rev_old = str(existing.get("review_status") or "")
+    was_pending = (existing.get("is_pending_review") == 1) or ("待审核" in rev_old)
+    was_recut = (existing.get("is_needs_recut") == 1) or ("重切" in rev_old)
+    if was_pending or was_recut:
+        from_status = build_review_status(was_pending, False, was_recut, fallback="待审核")
+    else:
+        from_status = str(existing.get("approved_from_status") or "").strip() or "待审核"
+
+    comp_cn, comp_raw = _format_cn_and_raw_date(completed_date_raw)
+
     with get_connection(db_path) as conn:
         cursor = conn.cursor()
         cursor.execute("""
             UPDATE patients SET
                 review_status = '完成审核',
                 is_pending_review = 0,
+                is_needs_recut = 0,
+                approved_from_status = ?,
+                review_completed_date = ?,
+                review_completed_date_raw = ?,
                 updated_at = ?
             WHERE pathology_no = ?
-        """, (now_str, p_no))
+        """, (from_status, comp_cn, comp_raw, now_str, p_no))
         conn.commit()
     return get_patient(db_path, p_no)
 
@@ -765,10 +860,11 @@ def get_today_patients(db_path, today_raw=None, report_date=None, submission_dat
         return [patient_row_to_dict(r) for r in rows]
 
 
-def get_patients_for_report_making(db_path, date_raw=None, keyword=None, report_date=None, submission_date=None):
+def get_patients_for_report_making(db_path, date_raw=None, keyword=None, report_date=None, submission_date=None,
+                                   progress_filter=None, flag_filter=None, limit=200):
     """
     Retrieve patients for Report Making workspace.
-    Supports filtering by report_date, submission_date, and search keyword.
+    Supports filtering by report_date, submission_date, keyword, progress_filter, and flag_filter.
     """
     conditions = []
     values = []
@@ -780,12 +876,39 @@ def get_patients_for_report_making(db_path, date_raw=None, keyword=None, report_
         conditions.append("(report_date_raw = ? OR submission_date_raw = ? OR created_at LIKE ?)")
         values.extend([date_raw, date_raw, f"{date_raw}%"])
 
+    prog = str(progress_filter or "").strip().upper()
+    if prog == "UNSAVED":
+        conditions.append("(archived = 0 AND (final_report_path IS NULL OR TRIM(final_report_path) = ''))")
+    elif prog == "SAVED_UNARCHIVED":
+        conditions.append("(archived = 0 AND final_report_path IS NOT NULL AND TRIM(final_report_path) != '')")
+    elif prog == "REARCHIVE":
+        conditions.append("(archived = 2 OR (review_status = '完成审核' AND archived != 1))")
+    elif prog == "ARCHIVED":
+        conditions.append("(archived = 1)")
+
+    flag = str(flag_filter or "").strip().upper()
+    if flag == "NORMAL":
+        conditions.append(
+            "(is_pending_review = 0 AND is_needs_recut = 0 AND is_needs_ihc = 0 "
+            "AND (review_status IS NULL OR review_status IN ('', '无', '未审核', '已制作', '无需审核')))"
+        )
+    elif flag == "PENDING":
+        conditions.append("((is_pending_review = 1 OR review_status LIKE '%待审核%') AND COALESCE(review_status, '') != '完成审核')")
+    elif flag == "RECUT":
+        conditions.append("((is_needs_recut = 1 OR review_status LIKE '%重切%') AND COALESCE(review_status, '') != '完成审核')")
+    elif flag == "IHC":
+        conditions.append("(is_needs_ihc = 1 OR review_status LIKE '%免疫组化%')")
+    elif flag == "APPROVED":
+        conditions.append("(review_status = '完成审核')")
+
     _append_keyword_filter(conditions, values, keyword=keyword)
 
     sql = "SELECT * FROM patients"
     if conditions:
         sql += " WHERE " + " AND ".join(conditions)
-    sql += " ORDER BY pathology_no ASC LIMIT 200"
+    sql += " ORDER BY pathology_no ASC"
+    if limit is not None and int(limit) > 0:
+        sql += f" LIMIT {int(limit)}"
 
     with get_connection(db_path) as conn:
         cursor = conn.cursor()
@@ -794,13 +917,46 @@ def get_patients_for_report_making(db_path, date_raw=None, keyword=None, report_
         return [patient_row_to_dict(r) for r in rows]
 
 
-def get_patients_for_review(db_path, include_approved=False, report_date=None, submission_date=None, keyword=None):
+def get_patients_for_review(db_path, include_approved=False, report_date=None, submission_date=None, keyword=None, status_filter=None):
     """
     Retrieve patients for Report Review workspace.
-    Includes pending review and recut patients (excluding pure IHC patients),
-    filterable by report/submission dates and keyword.
+    Supports status_filter ('pending_all', 'pending', 'recut', 'approved_unarchived', 'approved_archived', 'all')
+    as well as legacy include_approved toggle, report/submission dates, and keyword.
     """
-    if include_approved:
+    sf = str(status_filter or "").strip().lower()
+    if sf == "pending":
+        conditions = [
+            "(is_pending_review = 1 OR review_status LIKE '%待审核%')",
+            "COALESCE(review_status, '') != '完成审核'"
+        ]
+    elif sf == "recut":
+        conditions = [
+            "(is_needs_recut = 1 OR review_status LIKE '%重切%')",
+            "COALESCE(review_status, '') != '完成审核'"
+        ]
+    elif sf == "approved_unarchived":
+        conditions = [
+            "review_status = '完成审核'",
+            "archived IN (0, 2)"
+        ]
+    elif sf == "approved_archived":
+        conditions = [
+            "review_status = '完成审核'",
+            "archived = 1"
+        ]
+    elif sf == "all":
+        conditions = [
+            "(is_pending_review = 1 OR is_needs_recut = 1 "
+            "OR review_status LIKE '%待审核%' OR review_status LIKE '%重切%' "
+            "OR review_status = '完成审核')"
+        ]
+    elif sf == "pending_all":
+        conditions = [
+            "(is_pending_review = 1 OR is_needs_recut = 1 "
+            "OR review_status LIKE '%待审核%' OR review_status LIKE '%重切%')",
+            "COALESCE(review_status, '') != '完成审核'"
+        ]
+    elif include_approved:
         conditions = [
             "(is_pending_review = 1 OR is_needs_recut = 1 "
             "OR review_status LIKE '%待审核%' OR review_status LIKE '%重切%' "
@@ -810,7 +966,7 @@ def get_patients_for_review(db_path, include_approved=False, report_date=None, s
         conditions = [
             "(is_pending_review = 1 OR is_needs_recut = 1 "
             "OR review_status LIKE '%待审核%' OR review_status LIKE '%重切%')",
-            "review_status != '完成审核'"
+            "COALESCE(review_status, '') != '完成审核'"
         ]
     values = []
 
@@ -904,6 +1060,13 @@ def upsert_ihc_report(db_path, pathology_no, data, mode="create"):
     rev_doc = str(data.get("review_doctor", existing.get("review_doctor", "") if existing else "")).strip()
     rep_date = str(data.get("report_date", existing.get("report_date", "") if existing else "")).strip()
     rep_date_raw = str(data.get("report_date_raw", existing.get("report_date_raw", "") if existing else "")).strip()
+    if mode == "create":
+        ihc_created_cn, ihc_created_raw = _format_cn_and_raw_date(
+            data.get("ihc_created_date_raw") or data.get("ihc_created_date")
+        )
+    else:
+        ihc_created_cn = str(existing.get("ihc_created_date", "") if existing else "").strip()
+        ihc_created_raw = str(existing.get("ihc_created_date_raw", "") if existing else "").strip()
     micro_desc = str(data.get("microscopic_desc", existing.get("microscopic_desc", "") if existing else "")).strip()
     patho_diag = str(data.get("pathology_diag", existing.get("pathology_diag", "") if existing else "")).strip()
     img_cnt = int(data.get("image_count", existing.get("image_count", 1) if existing else 1) or 1)
@@ -916,9 +1079,10 @@ def upsert_ihc_report(db_path, pathology_no, data, mode="create"):
                 pathology_no, ihc_created, ihc_dir, ihc_doc_path, ihc_photo_dir,
                 source_archive_path, source_archive_filename,
                 report_doctor, review_doctor, report_date, report_date_raw,
+                ihc_created_date, ihc_created_date_raw,
                 microscopic_desc, pathology_diag, selected_images, image_count, biopsy_sites,
                 archived, archive_file, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(pathology_no) DO UPDATE SET
                 ihc_created = excluded.ihc_created,
                 ihc_dir = excluded.ihc_dir,
@@ -930,6 +1094,8 @@ def upsert_ihc_report(db_path, pathology_no, data, mode="create"):
                 review_doctor = excluded.review_doctor,
                 report_date = excluded.report_date,
                 report_date_raw = excluded.report_date_raw,
+                ihc_created_date = excluded.ihc_created_date,
+                ihc_created_date_raw = excluded.ihc_created_date_raw,
                 microscopic_desc = excluded.microscopic_desc,
                 pathology_diag = excluded.pathology_diag,
                 selected_images = excluded.selected_images,
@@ -942,6 +1108,7 @@ def upsert_ihc_report(db_path, pathology_no, data, mode="create"):
             p_no, ihc_created, ihc_dir, ihc_doc_path, ihc_photo_dir,
             src_arch_path, src_arch_name,
             rep_doc, rev_doc, rep_date, rep_date_raw,
+            ihc_created_cn, ihc_created_raw,
             micro_desc, patho_diag,
             json.dumps(selected_images, ensure_ascii=False),
             img_cnt,
@@ -1180,6 +1347,8 @@ def _extract_joined_ihc_dict(row_dict):
         "ihc_review_doctor": "review_doctor",
         "ihc_report_date": "report_date",
         "ihc_report_date_raw": "report_date_raw",
+        "ihc_created_date": "ihc_created_date",
+        "ihc_created_date_raw": "ihc_created_date_raw",
         "ihc_microscopic_desc": "microscopic_desc",
         "ihc_pathology_diag": "pathology_diag",
         "ihc_selected_images": "selected_images",
@@ -1245,6 +1414,8 @@ def get_patients_for_ihc(db_path, report_date=None, submission_date=None, keywor
                ihc.review_doctor AS ihc_review_doctor,
                ihc.report_date AS ihc_report_date,
                ihc.report_date_raw AS ihc_report_date_raw,
+               ihc.ihc_created_date AS ihc_created_date,
+               ihc.ihc_created_date_raw AS ihc_created_date_raw,
                ihc.microscopic_desc AS ihc_microscopic_desc,
                ihc.pathology_diag AS ihc_pathology_diag,
                ihc.selected_images AS ihc_selected_images,
@@ -1352,7 +1523,8 @@ def search_patients(db_path, query_params):
 
 def _query_output_patients(db_path, base_conditions, prefix=None, today_only=False, today_str=None,
                            prefixes=None, report_start_date=None, report_end_date=None,
-                           sub_start_date=None, sub_end_date=None):
+                           sub_start_date=None, sub_end_date=None,
+                           review_start_date=None, review_end_date=None):
     """Shared helper for querying archived output lists with date-range and prefix filters."""
     if not today_str:
         today_str = datetime.now().strftime("%Y-%m-%d")
@@ -1367,6 +1539,13 @@ def _query_output_patients(db_path, base_conditions, prefix=None, today_only=Fal
     else:
         _append_date_filter(conditions, values, REP_DATE_EXPR, start_date=report_start_date, end_date=report_end_date)
         _append_date_filter(conditions, values, SUB_DATE_EXPR, start_date=sub_start_date, end_date=sub_end_date)
+        _append_date_filter(
+            conditions,
+            values,
+            "COALESCE(NULLIF(review_completed_date_raw, ''), '')",
+            start_date=review_start_date,
+            end_date=review_end_date
+        )
 
     sql = "SELECT * FROM patients WHERE " + " AND ".join(conditions) + " ORDER BY pathology_no DESC"
     with get_connection(db_path) as conn:
@@ -1377,13 +1556,15 @@ def _query_output_patients(db_path, base_conditions, prefix=None, today_only=Fal
 
 def get_output_regular_patients(db_path, prefix=None, today_only=False, today_str=None,
                                 prefixes=None, report_start_date=None, report_end_date=None,
-                                sub_start_date=None, sub_end_date=None):
+                                sub_start_date=None, sub_end_date=None, include_rearchive=True):
     """
     Retrieve archived regular patients (List 1 in Report Output).
-    archived in (1, 2) AND not pending review / not recut (IHC-only patients follow regular flow).
+    archived in (1, 2) (or strictly archived = 1 when include_rearchive=False)
+    AND not pending review / not recut (IHC-only patients follow regular flow).
     """
+    arch_cond = "archived IN (1, 2)" if include_rearchive else "archived = 1"
     base_conditions = [
-        "archived IN (1, 2)",
+        arch_cond,
         "is_pending_review = 0",
         "is_needs_recut = 0",
         "(review_status IS NULL OR review_status IN ('', '无', '未审核', '已制作', '免疫组化'))"
@@ -1397,32 +1578,38 @@ def get_output_regular_patients(db_path, prefix=None, today_only=False, today_st
 
 def get_output_special_approved_patients(db_path, prefix=None, today_only=False, today_str=None,
                                          prefixes=None, report_start_date=None, report_end_date=None,
-                                         sub_start_date=None, sub_end_date=None):
+                                         sub_start_date=None, sub_end_date=None,
+                                         review_start_date=None, review_end_date=None,
+                                         include_rearchive=True):
     """
     Retrieve archived approved special patients (List 2 in Report Output).
-    archived in (1, 2) AND review_status == '完成审核'.
+    archived in (1, 2) (or strictly archived = 1 when include_rearchive=False) AND review_status == '完成审核'.
     """
+    arch_cond = "archived IN (1, 2)" if include_rearchive else "archived = 1"
     base_conditions = [
-        "archived IN (1, 2)",
+        arch_cond,
         "review_status = '完成审核'"
     ]
     return _query_output_patients(
         db_path, base_conditions, prefix=prefix, today_only=today_only, today_str=today_str,
         prefixes=prefixes, report_start_date=report_start_date, report_end_date=report_end_date,
-        sub_start_date=sub_start_date, sub_end_date=sub_end_date
+        sub_start_date=sub_start_date, sub_end_date=sub_end_date,
+        review_start_date=review_start_date, review_end_date=review_end_date
     )
 
 
 def get_output_ihc_patients(db_path, prefix=None, today_only=False, today_str=None,
                             prefixes=None, report_start_date=None, report_end_date=None,
-                            sub_start_date=None, sub_end_date=None):
+                            sub_start_date=None, sub_end_date=None,
+                            ihc_created_start_date=None, ihc_created_end_date=None,
+                            include_rearchive=True):
     """
     Retrieve archived independent IHC reports (List 3 in Report Output).
     """
     if not today_str:
         today_str = datetime.now().strftime("%Y-%m-%d")
 
-    conditions = ["ihc.archived IN (1, 2)"]
+    conditions = ["ihc.archived IN (1, 2)" if include_rearchive else "ihc.archived = 1"]
     values = []
 
     if prefixes is not None:
@@ -1450,11 +1637,13 @@ def get_output_ihc_patients(db_path, prefix=None, today_only=False, today_str=No
 
     ihc_rep_expr = "COALESCE(NULLIF(ihc.report_date_raw, ''), NULLIF(p.report_date_raw, ''), substr(p.created_at, 1, 10))"
     p_sub_expr = "COALESCE(NULLIF(p.submission_date_raw, ''), NULLIF(p.report_date_raw, ''), substr(p.created_at, 1, 10))"
+    ihc_gen_expr = "COALESCE(NULLIF(ihc.ihc_created_date_raw, ''), NULLIF(substr(ihc.created_at, 1, 10), ''), '')"
     if today_only:
         _append_date_filter(conditions, values, ihc_rep_expr, single_date=today_str)
     else:
         _append_date_filter(conditions, values, ihc_rep_expr, start_date=report_start_date, end_date=report_end_date)
         _append_date_filter(conditions, values, p_sub_expr, start_date=sub_start_date, end_date=sub_end_date)
+        _append_date_filter(conditions, values, ihc_gen_expr, start_date=ihc_created_start_date, end_date=ihc_created_end_date)
 
     sql = """
         SELECT p.*,
@@ -1468,6 +1657,8 @@ def get_output_ihc_patients(db_path, prefix=None, today_only=False, today_str=No
                ihc.review_doctor AS ihc_review_doctor,
                ihc.report_date AS ihc_report_date,
                ihc.report_date_raw AS ihc_report_date_raw,
+               ihc.ihc_created_date AS ihc_created_date,
+               ihc.ihc_created_date_raw AS ihc_created_date_raw,
                ihc.microscopic_desc AS ihc_microscopic_desc,
                ihc.pathology_diag AS ihc_pathology_diag,
                ihc.selected_images AS ihc_selected_images,
@@ -1493,6 +1684,8 @@ def get_output_ihc_patients(db_path, prefix=None, today_only=False, today_str=No
             d["review_doctor"] = ihc.get("review_doctor") or d.get("review_doctor", "")
             d["report_date"] = ihc.get("report_date") or d.get("report_date", "")
             d["report_date_raw"] = ihc.get("report_date_raw") or d.get("report_date_raw", "")
+            d["ihc_created_date"] = ihc.get("ihc_created_date", "")
+            d["ihc_created_date_raw"] = ihc.get("ihc_created_date_raw", "")
             d["microscopic_desc"] = ihc.get("microscopic_desc", "")
             d["pathology_diag"] = ihc.get("pathology_diag") or d.get("pathology_diag", "")
             d["final_report_path"] = ihc.get("ihc_doc_path", "")
@@ -1518,16 +1711,24 @@ def revoke_patient_archive_db(db_path, pathology_no):
     return get_patient(db_path, p_no)
 
 def revoke_patient_approval_db(db_path, pathology_no):
-    """Revoke approval status for a special patient in database, returning to review queue."""
+    """Revoke approval status for a special patient in database, returning to original pending/recut queue."""
     p_no = pathology_no.strip().upper()
     existing = get_patient(db_path, p_no)
     if not existing:
         return None
 
     is_ihc = (existing.get("is_needs_ihc") == 1)
-    is_recut = (existing.get("is_needs_recut") == 1)
-    is_pending = 1
-    new_status = build_review_status(True, is_ihc, is_recut, fallback="待审核")
+    from_st = str(existing.get("approved_from_status") or "").strip()
+    if from_st:
+        is_pending = 1 if ("待审核" in from_st) else 0
+        is_recut = 1 if ("重切" in from_st) else 0
+        if not is_pending and not is_recut:
+            is_pending = 1
+    else:
+        is_recut = 1 if (existing.get("is_needs_recut") == 1) else 0
+        is_pending = 1 if (existing.get("is_pending_review") == 1 or not is_recut) else 0
+
+    new_status = build_review_status(bool(is_pending), is_ihc, bool(is_recut), fallback="待审核")
 
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with get_connection(db_path) as conn:
@@ -1536,9 +1737,13 @@ def revoke_patient_approval_db(db_path, pathology_no):
             UPDATE patients SET
                 review_status = ?,
                 is_pending_review = ?,
+                is_needs_recut = ?,
+                review_completed_date = '',
+                review_completed_date_raw = '',
+                approved_from_status = '',
                 updated_at = ?
             WHERE pathology_no = ?
-        """, (new_status, is_pending, now_str, p_no))
+        """, (new_status, is_pending, is_recut, now_str, p_no))
         conn.commit()
     return get_patient(db_path, p_no)
 
@@ -1566,19 +1771,15 @@ def get_patients_for_signing_sheet(db_path, start_date=None, end_date=None, pref
         return [patient_row_to_dict(r) for r in cursor.fetchall()]
 
 
-def get_today_batch_archivable_patients(db_path, today_str=None):
+def _query_batch_archivable_patients(db_path, today_only=True, today_str=None):
     """
-    Retrieve patients with today's report date that have a saved report not yet archived
-    (includes regular reports, IHC-only reports, and approved reports; excludes pending review / recut).
+    Shared query for batch-archivable patients: saved unarchived (0) or needs-rearchive (2) reports
+    whose review is completed or not pending/recut.
     """
-    if not today_str:
-        today_str = datetime.now().strftime("%Y-%m-%d")
-
     conditions = [
         "archived IN (0, 2)",
         "final_report_path IS NOT NULL",
         "TRIM(final_report_path) != ''",
-        f"({REP_DATE_EXPR} = ?)",
         "("
         "review_status = '完成审核' "
         "OR ("
@@ -1587,9 +1788,32 @@ def get_today_batch_archivable_patients(db_path, today_str=None):
         ")"
         ")"
     ]
+    values = []
+    if today_only:
+        if not today_str:
+            today_str = datetime.now().strftime("%Y-%m-%d")
+        conditions.append(f"({REP_DATE_EXPR} = ?)")
+        values.append(today_str)
+
     sql = "SELECT * FROM patients WHERE " + " AND ".join(conditions) + " ORDER BY pathology_no ASC"
 
     with get_connection(db_path) as conn:
         cursor = conn.cursor()
-        cursor.execute(sql, [today_str])
+        cursor.execute(sql, values)
         return [patient_row_to_dict(r) for r in cursor.fetchall()]
+
+
+def get_today_batch_archivable_patients(db_path, today_str=None):
+    """
+    Retrieve patients with today's report date that have a saved report not yet archived
+    (includes regular reports, IHC-only reports, and approved reports; excludes pending review / recut).
+    """
+    return _query_batch_archivable_patients(db_path, today_only=True, today_str=today_str)
+
+
+def get_all_batch_archivable_patients(db_path):
+    """
+    Retrieve all patients across all dates that have a saved archivable report
+    (saved unarchived regular/IHC-only reports, approved unarchived review/recut reports, and modified re-archive reports).
+    """
+    return _query_batch_archivable_patients(db_path, today_only=False)

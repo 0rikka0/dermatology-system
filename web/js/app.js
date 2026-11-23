@@ -705,6 +705,7 @@ function startApp() {
       } else if (targetId === "tab-ihc") {
         loadIhcPatients();
       } else if (targetId === "tab-output") {
+        initOutputDefaultFilters();
         loadOutputRegularPatients();
         loadOutputSpecialPatients();
         loadOutputIhcPatients();
@@ -749,6 +750,7 @@ function startApp() {
           state.entryDefaultsInitialized = true;
         }
         initMakingDefaultDates();
+        initOutputDefaultFilters();
 
         // Auto generate first sequence number if pathology no is empty
         if (!pathologyNoInput.value) {
@@ -1769,11 +1771,14 @@ function startApp() {
   const btnMakingAllDates = document.getElementById("btn-making-all-dates");
   const makingFilterSubDate = document.getElementById("making-filter-sub-date");
   const btnMakingSubAll = document.getElementById("btn-making-sub-all");
+  const makingFilterProgress = document.getElementById("making-filter-progress");
+  const makingFilterFlag = document.getElementById("making-filter-flag");
   const makingFilterKeyword = document.getElementById("making-filter-keyword");
   const btnMakingSearch = document.getElementById("btn-making-search");
   const btnRefreshMaking = document.getElementById("btn-refresh-making");
   const makingCountBadge = document.getElementById("making-count-badge");
   const btnMakingBatchArchiveToday = document.getElementById("btn-making-batch-archive-today");
+  const btnMakingBatchArchiveAll = document.getElementById("btn-making-batch-archive-all");
   const makingPatientList = document.getElementById("making-patient-list");
 
   const makingEmptyHint = document.getElementById("making-empty-hint");
@@ -1830,10 +1835,14 @@ function startApp() {
       initMakingDefaultDates();
       const repDateVal = makingFilterDate ? (makingFilterDate.value || "") : "";
       const subDateVal = makingFilterSubDate ? (makingFilterSubDate.value || "") : "";
+      const progressVal = makingFilterProgress ? (makingFilterProgress.value || "ALL") : "ALL";
+      const flagVal = makingFilterFlag ? (makingFilterFlag.value || "ALL") : "ALL";
       const kwVal = makingFilterKeyword.value.trim();
       const params = new URLSearchParams();
       if (repDateVal) params.set("report_date", repDateVal);
       if (subDateVal) params.set("submission_date", subDateVal);
+      if (progressVal && progressVal !== "ALL") params.set("progress_filter", progressVal);
+      if (flagVal && flagVal !== "ALL") params.set("flag_filter", flagVal);
       if (kwVal) params.set("keyword", kwVal);
 
       makingPatientList.innerHTML = `<div class="patient-list-empty">正在加载报告列表...</div>`;
@@ -2345,7 +2354,7 @@ function startApp() {
     // Check prohibition for 待审核 and 重切 (unless already 完成审核; IHC-only follows regular archiving)
     const isApproved = (p.review_status === "完成审核") && !mkIsPendingReview.checked && !(mkIsNeedsRecut && mkIsNeedsRecut.checked);
     const isPending = mkIsPendingReview.checked || (!isApproved && (p.is_pending_review == 1 || (p.review_status && p.review_status.includes("待审核"))));
-    const isRecut = (!isApproved && ((mkIsNeedsRecut && mkIsNeedsRecut.checked) || p.is_needs_recut == 1 || (p.review_status && p.review_status.includes("重切"))));
+    const isRecut = (mkIsNeedsRecut && mkIsNeedsRecut.checked) || (!isApproved && (p.is_needs_recut == 1 || (p.review_status && p.review_status.includes("重切"))));
 
     if (isPending || isRecut) {
       alert("⚠️ 【禁止直接归档】\n\n该报告已被标记为【待审核 / 重切】！\n在点击保存时，系统已自动将其放入【特殊患者归档】待审队列。\n\n操作指引：请移步【报告审核】工作区由上级医生完成专家审核后，方可进行归档。");
@@ -2507,60 +2516,96 @@ function startApp() {
     });
   }
 
+  async function runMakingBatchArchive({ btnEl, endpoint, defaultBtnHtml, emptyMsg, buildConfirmMsg }) {
+    if (!btnEl) return;
+    btnEl.disabled = true;
+    btnEl.innerHTML = `<span>⏳ 正在检索可归档报告...</span>`;
+    try {
+      const preRes = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ dry_run: true })
+      });
+      const preData = await preRes.json();
+      if (!preData.success) {
+        showToast("检索可归档报告失败: " + (preData.error || "未知错误"), "error");
+        return;
+      }
+      const cands = preData.candidates || [];
+      if (!cands.length) {
+        showToast(emptyMsg, "info");
+        return;
+      }
+      const ok = confirm(buildConfirmMsg(preData, cands));
+      if (!ok) return;
+
+      btnEl.innerHTML = `<span>⏳ 正在批量归档 ${cands.length} 份...</span>`;
+      const data = await fetchJsonWithSafetyConfirm(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({})
+      });
+      if (data.success) {
+        showToast(data.message, data.failed_count ? "info" : "success");
+      } else if (!data.cancelled) {
+        showToast(data.message || data.error || "批量归档失败", "error");
+      }
+      if (data.failed && data.failed.length) {
+        const failMsg = data.failed.map(f => `${f.pathology_no} (${f.name}): ${f.error}`).join("\n");
+        alert(`以下报告归档失败，请检查是否被Word占用：\n\n${failMsg}`);
+      }
+      if (makingState.selectedPatient && data.archived_nos && data.archived_nos.includes(makingState.selectedPatient.pathology_no)) {
+        makingState.selectedPatient.archived = 1;
+      }
+      await loadMakingPatients();
+    } catch (err) {
+      showToast("批量归档请求异常: " + err.message, "error");
+    } finally {
+      btnEl.disabled = false;
+      btnEl.innerHTML = defaultBtnHtml;
+    }
+  }
+
   // Batch archive today's saved-unarchived reports (normal & IHC-only, excluding 待审核/重切)
   if (btnMakingBatchArchiveToday) {
-    btnMakingBatchArchiveToday.addEventListener("click", async () => {
-      btnMakingBatchArchiveToday.disabled = true;
-      btnMakingBatchArchiveToday.innerHTML = `<span>⏳ 正在检索今日可归档报告...</span>`;
-      try {
-        const preRes = await fetch("/api/reports/batch_archive_today", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ dry_run: true })
-        });
-        const preData = await preRes.json();
-        if (!preData.success) {
-          showToast("检索可归档报告失败: " + (preData.error || "未知错误"), "error");
-          return;
+    btnMakingBatchArchiveToday.addEventListener("click", () => {
+      runMakingBatchArchive({
+        btnEl: btnMakingBatchArchiveToday,
+        endpoint: "/api/reports/batch_archive_today",
+        defaultBtnHtml: `<span>📦 一键归档今日已保存未归档报告</span>`,
+        emptyMsg: "今日（报告日期为今日）暂无已保存未归档的可归档报告（普通及仅免疫组化）",
+        buildConfirmMsg: (preData, cands) => {
+          const previewLines = cands.slice(0, 8).map(c => `• ${c.pathology_no}  ${c.name}`).join("\n");
+          const extraHint = cands.length > 8 ? `\n... 等共 ${cands.length} 份` : "";
+          return (
+            `检测到今日（${preData.today}）共有 ${cands.length} 份已保存未归档报告（含普通报告及仅免疫组化报告，不含待审核/重切）：\n\n` +
+            `${previewLines}${extraHint}\n\n确定要一键全部归档吗？`
+          );
         }
-        const cands = preData.candidates || [];
-        if (!cands.length) {
-          showToast("今日（报告日期为今日）暂无已保存未归档的可归档报告（普通及仅免疫组化）", "info");
-          return;
-        }
-        const previewLines = cands.slice(0, 8).map(c => `• ${c.pathology_no}  ${c.name}`).join("\n");
-        const extraHint = cands.length > 8 ? `\n... 等共 ${cands.length} 份` : "";
-        const ok = confirm(
-          `检测到今日（${preData.today}）共有 ${cands.length} 份已保存未归档报告（含普通报告及仅免疫组化报告，不含待审核/重切）：\n\n` +
-          `${previewLines}${extraHint}\n\n确定要一键全部归档吗？`
-        );
-        if (!ok) return;
+      });
+    });
+  }
 
-        btnMakingBatchArchiveToday.innerHTML = `<span>⏳ 正在批量归档 ${cands.length} 份...</span>`;
-        const data = await fetchJsonWithSafetyConfirm("/api/reports/batch_archive_today", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({})
-        });
-        if (data.success) {
-          showToast(data.message, data.failed_count ? "info" : "success");
-        } else {
-          showToast(data.message || data.error || "批量归档失败", "error");
+  // Batch archive ALL archivable reports (saved unarchived, approved unarchived, modified re-archive)
+  if (btnMakingBatchArchiveAll) {
+    btnMakingBatchArchiveAll.addEventListener("click", () => {
+      runMakingBatchArchive({
+        btnEl: btnMakingBatchArchiveAll,
+        endpoint: "/api/reports/batch_archive_all",
+        defaultBtnHtml: `<span>📦 一键归档所有未归档的报告</span>`,
+        emptyMsg: "暂无可归档的报告（含已保存未归档、已审核未归档、需重新归档）",
+        buildConfirmMsg: (_preData, cands) => {
+          const previewLines = cands.slice(0, 8).map(c => {
+            const tag = c.archived === 2 ? "需重新归档" : (c.review_status === "完成审核" ? "已审核未归档" : "已保存未归档");
+            return `• ${c.pathology_no}  ${c.name} (${tag})`;
+          }).join("\n");
+          const extraHint = cands.length > 8 ? `\n... 等共 ${cands.length} 份` : "";
+          return (
+            `检测到共有 ${cands.length} 份可归档报告（包括已保存未归档的普通/组化报告、已审核未归档的审核/重切报告、因修改需重新归档的报告，自动跳过尚未完成审核的待审核/重切报告）：\n\n` +
+            `${previewLines}${extraHint}\n\n确定要一键全部归档吗？`
+          );
         }
-        if (data.failed && data.failed.length) {
-          const failMsg = data.failed.map(f => `${f.pathology_no} (${f.name}): ${f.error}`).join("\n");
-          alert(`以下报告归档失败，请检查是否被Word占用：\n\n${failMsg}`);
-        }
-        if (makingState.selectedPatient && data.archived_nos && data.archived_nos.includes(makingState.selectedPatient.pathology_no)) {
-          makingState.selectedPatient.archived = 1;
-        }
-        await loadMakingPatients();
-      } catch (err) {
-        showToast("批量归档请求异常: " + err.message, "error");
-      } finally {
-        btnMakingBatchArchiveToday.disabled = false;
-        btnMakingBatchArchiveToday.innerHTML = `<span>📦 一键归档今日已保存未归档报告</span>`;
-      }
+      });
     });
   }
 
@@ -2585,6 +2630,8 @@ function startApp() {
     btnSearchEl: btnMakingSearch,
     onReload: loadMakingPatients
   });
+  if (makingFilterProgress) makingFilterProgress.addEventListener("change", () => loadMakingPatients());
+  if (makingFilterFlag) makingFilterFlag.addEventListener("change", () => loadMakingPatients());
 
   btnRefreshMaking.addEventListener("click", () => {
     loadMakingPatients(true);
@@ -2603,7 +2650,7 @@ function startApp() {
 
   const reviewCountBadge = document.getElementById("review-count-badge");
   const btnRefreshReview = document.getElementById("btn-refresh-review");
-  const reviewShowApprovedToggle = document.getElementById("review-show-approved-toggle");
+  const reviewFilterStatus = document.getElementById("review-filter-status");
   const reviewFilterReportDate = document.getElementById("review-filter-report-date");
   const btnReviewReportToday = document.getElementById("btn-review-report-today");
   const btnReviewReportAll = document.getElementById("btn-review-report-all");
@@ -2650,9 +2697,10 @@ function startApp() {
   // Load review patients
   async function loadReviewPatients(reloadSelectedPhotos = false) {
     try {
-      const includeApproved = reviewShowApprovedToggle.checked ? "1" : "0";
+      const statusFilter = reviewFilterStatus ? reviewFilterStatus.value : "pending";
       const params = new URLSearchParams();
-      params.set("include_approved", includeApproved);
+      params.set("status_filter", statusFilter);
+      params.set("include_approved", (statusFilter === "approved_unarchived" || statusFilter === "approved_archived" || statusFilter === "all") ? "1" : "0");
       if (reviewFilterReportDate && reviewFilterReportDate.value) {
         params.set("report_date", reviewFilterReportDate.value);
       }
@@ -2689,7 +2737,7 @@ function startApp() {
 
   function renderReviewPatientList() {
     if (!reviewState.patients.length) {
-      reviewPatientList.innerHTML = `<div class="patient-list-empty">暂无待审核或重切报告</div>`;
+      reviewPatientList.innerHTML = `<div class="patient-list-empty">暂无符合当前筛选条件的患者</div>`;
       return;
     }
 
@@ -2700,7 +2748,13 @@ function startApp() {
       const statusFillClass = getMakingCardStatusClass(p);
       card.className = `patient-list-item ${statusFillClass} ${p.external_modified ? "external-modified-card" : ""} ${isSelected ? "selected" : ""}`.trim();
 
-      const badgeHtml = `${renderExternalModBadge(p, false)}${renderReviewStatusBadges(p)}`;
+      let archBadge = "";
+      if (p.archived === 1) {
+        archBadge = `<span class="badge-status badge-archived">已归档</span>`;
+      } else if (p.archived === 2 || p.review_status === "完成审核") {
+        archBadge = `<span class="badge-status badge-rearchive">需重新归档</span>`;
+      }
+      const badgeHtml = `${renderExternalModBadge(p, false)}${renderReviewStatusBadges(p)}${archBadge}`;
 
       card.innerHTML = `
         <div class="patient-item-header">
@@ -2755,9 +2809,12 @@ function startApp() {
 
     revMicroscopicDesc.value = effPatient.microscopic_desc || "";
     revPathologyDiag.value = effPatient.pathology_diag || "";
-    if (effPatient.archived === 2) {
-      revSaveStatus.textContent = "已同步草稿，请至【报告制作】重新归档";
+    if (effPatient.archived === 2 || (effPatient.review_status === "完成审核" && effPatient.archived !== 1)) {
+      revSaveStatus.textContent = "需重新归档（可在本页自动归档或至【报告制作】归档）";
       revSaveStatus.style.color = "var(--warning)";
+    } else if (effPatient.review_status === "完成审核" && effPatient.archived === 1) {
+      revSaveStatus.textContent = "已完成审核并已归档";
+      revSaveStatus.style.color = "var(--success)";
     } else {
       revSaveStatus.textContent = "就绪";
       revSaveStatus.style.color = "var(--text-muted)";
@@ -3043,7 +3100,7 @@ function startApp() {
     });
   }
 
-  // Approve patient review (2.9)
+  // Approve patient review (2.9 & 1.1 auto-archive confirmation)
   btnRevApprove.addEventListener("click", async () => {
     if (!reviewState.selectedPatient) return;
     const p = reviewState.selectedPatient;
@@ -3060,8 +3117,45 @@ function startApp() {
       const data = await res.json();
 
       if (data.success) {
-        showToast(data.message, "success");
         reviewState.selectedPatient = data.patient;
+        revBadgeStatus.textContent = (data.patient && data.patient.review_status) || "完成审核";
+
+        const wantAutoArchive = confirm(
+          `患者 [${p.name}] (病理号: ${p.pathology_no}) 已完成审核！\n\n` +
+          `是否立即自动归档？\n` +
+          `• 点击【确定】（是）：立即自动归档至【已归档报告】并移入【完成审核】目录\n` +
+          `• 点击【取消】（否）：暂不归档，标注为【需重新归档】`
+        );
+
+        if (wantAutoArchive) {
+          btnRevApprove.innerHTML = `<span>⏳ 正在自动归档...</span>`;
+          const archData = await fetchJsonWithSafetyConfirm("/api/reports/archive", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ pathology_no: p.pathology_no, source: "review" })
+          });
+          if (archData.success) {
+            if (archData.patient) {
+              reviewState.selectedPatient = archData.patient;
+            }
+            revSaveStatus.textContent = `已完成审核并自动归档 (${new Date().toLocaleTimeString()})`;
+            revSaveStatus.style.color = "var(--success)";
+            showToast(archData.message || "已完成审核并自动归档！", "success");
+          } else if (archData.cancelled) {
+            revSaveStatus.textContent = "已完成审核（需重新归档）";
+            revSaveStatus.style.color = "var(--warning)";
+            showToast("已取消自动归档，患者已标注为【需重新归档】", "info");
+          } else {
+            revSaveStatus.textContent = "已完成审核（自动归档失败，需重新归档）";
+            revSaveStatus.style.color = "var(--warning)";
+            alert("自动归档失败: " + (archData.error || "未知错误"));
+            showToast("自动归档失败: " + (archData.error || "未知错误"), "error");
+          }
+        } else {
+          revSaveStatus.textContent = "已完成审核（需重新归档）";
+          revSaveStatus.style.color = "var(--warning)";
+          showToast("已完成审核，已标注为【需重新归档】", "info");
+        }
         loadReviewPatients();
       } else {
         showToast("审核失败: " + data.error, "error");
@@ -3123,9 +3217,11 @@ function startApp() {
   btnRevOpenPhotoDir.addEventListener("click", openReviewPhotoDir);
   if (btnRevCopyPhotoPath) btnRevCopyPhotoPath.addEventListener("click", copyReviewPhotoPath);
 
-  reviewShowApprovedToggle.addEventListener("change", () => {
-    loadReviewPatients(true);
-  });
+  if (reviewFilterStatus) {
+    reviewFilterStatus.addEventListener("change", () => {
+      loadReviewPatients(true);
+    });
+  }
 
   bindSidebarListFilter({
     reportDateEl: reviewFilterReportDate,
@@ -4054,7 +4150,8 @@ function startApp() {
   const outputState = {
     regPatients: [],
     specPatients: [],
-    ihcPatients: []
+    ihcPatients: [],
+    defaultsInitialized: false
   };
 
   const outputRegCountBadge = document.getElementById("output-reg-count-badge");
@@ -4073,6 +4170,7 @@ function startApp() {
   const btnOutputRegSubAll = document.getElementById("btn-output-reg-sub-all");
   const outputRegPfxAll = document.getElementById("output-reg-pfx-all");
   const outputRegPfxChks = document.querySelectorAll(".output-reg-pfx-chk");
+  const outputRegIncludeRearchive = document.getElementById("output-reg-include-rearchive");
 
   const outputSpecCountBadge = document.getElementById("output-spec-count-badge");
   const btnRefreshOutputSpec = document.getElementById("btn-refresh-output-spec");
@@ -4085,11 +4183,17 @@ function startApp() {
   const btnOutputSpecRepWeek = document.getElementById("btn-output-spec-rep-week");
   const btnOutputSpecRepMonth = document.getElementById("btn-output-spec-rep-month");
   const btnOutputSpecRepAll = document.getElementById("btn-output-spec-rep-all");
+  const outputSpecReviewStart = document.getElementById("output-spec-review-start");
+  const outputSpecReviewEnd = document.getElementById("output-spec-review-end");
+  const btnOutputSpecRevToday = document.getElementById("btn-output-spec-rev-today");
+  const btnOutputSpecRevWeek = document.getElementById("btn-output-spec-rev-week");
+  const btnOutputSpecRevAll = document.getElementById("btn-output-spec-rev-all");
   const outputSpecSubStart = document.getElementById("output-spec-sub-start");
   const outputSpecSubEnd = document.getElementById("output-spec-sub-end");
   const btnOutputSpecSubAll = document.getElementById("btn-output-spec-sub-all");
   const outputSpecPfxAll = document.getElementById("output-spec-pfx-all");
   const outputSpecPfxChks = document.querySelectorAll(".output-spec-pfx-chk");
+  const outputSpecIncludeRearchive = document.getElementById("output-spec-include-rearchive");
 
   const outputIhcCountBadge = document.getElementById("output-ihc-count-badge");
   const btnRefreshOutputIhc = document.getElementById("btn-refresh-output-ihc");
@@ -4102,20 +4206,96 @@ function startApp() {
   const btnOutputIhcRepWeek = document.getElementById("btn-output-ihc-rep-week");
   const btnOutputIhcRepMonth = document.getElementById("btn-output-ihc-rep-month");
   const btnOutputIhcRepAll = document.getElementById("btn-output-ihc-rep-all");
+  const outputIhcGenStart = document.getElementById("output-ihc-gen-start");
+  const outputIhcGenEnd = document.getElementById("output-ihc-gen-end");
+  const btnOutputIhcGenToday = document.getElementById("btn-output-ihc-gen-today");
+  const btnOutputIhcGenWeek = document.getElementById("btn-output-ihc-gen-week");
+  const btnOutputIhcGenAll = document.getElementById("btn-output-ihc-gen-all");
   const outputIhcSubStart = document.getElementById("output-ihc-sub-start");
   const outputIhcSubEnd = document.getElementById("output-ihc-sub-end");
   const btnOutputIhcSubAll = document.getElementById("btn-output-ihc-sub-all");
   const outputIhcPfxAll = document.getElementById("output-ihc-pfx-all");
   const outputIhcPfxChks = document.querySelectorAll(".output-ihc-pfx-chk");
+  const outputIhcIncludeRearchive = document.getElementById("output-ihc-include-rearchive");
+
+  function initOutputDefaultFilters() {
+    if (outputState.defaultsInitialized) return;
+    const today = getTodayDateStr();
+    [
+      [outputRegReportStart, outputRegReportEnd],
+      [outputSpecReportStart, outputSpecReportEnd],
+      [outputIhcReportStart, outputIhcReportEnd]
+    ].forEach(([sEl, eEl]) => {
+      if (sEl) sEl.value = today;
+      if (eEl) eEl.value = today;
+    });
+    outputState.defaultsInitialized = true;
+  }
+
+  function getOutputGroupConfig(type) {
+    if (type === "special") {
+      return {
+        type: "special",
+        listEl: outputSpecPatientList,
+        badgeEl: outputSpecCountBadge,
+        pfxAllEl: outputSpecPfxAll,
+        pfxChks: outputSpecPfxChks,
+        repStartEl: outputSpecReportStart,
+        repEndEl: outputSpecReportEnd,
+        revStartEl: outputSpecReviewStart,
+        revEndEl: outputSpecReviewEnd,
+        subStartEl: outputSpecSubStart,
+        subEndEl: outputSpecSubEnd,
+        includeRearchiveEl: outputSpecIncludeRearchive,
+        loadingText: "正在加载特殊审核完成报告..."
+      };
+    }
+    if (type === "ihc") {
+      return {
+        type: "ihc",
+        listEl: outputIhcPatientList,
+        badgeEl: outputIhcCountBadge,
+        pfxAllEl: outputIhcPfxAll,
+        pfxChks: outputIhcPfxChks,
+        repStartEl: outputIhcReportStart,
+        repEndEl: outputIhcReportEnd,
+        genStartEl: outputIhcGenStart,
+        genEndEl: outputIhcGenEnd,
+        subStartEl: outputIhcSubStart,
+        subEndEl: outputIhcSubEnd,
+        includeRearchiveEl: outputIhcIncludeRearchive,
+        loadingText: "正在加载免疫组化已归档报告..."
+      };
+    }
+    return {
+      type: "regular",
+      listEl: outputRegPatientList,
+      badgeEl: outputRegCountBadge,
+      pfxAllEl: outputRegPfxAll,
+      pfxChks: outputRegPfxChks,
+      repStartEl: outputRegReportStart,
+      repEndEl: outputRegReportEnd,
+      subStartEl: outputRegSubStart,
+      subEndEl: outputRegSubEnd,
+      includeRearchiveEl: outputRegIncludeRearchive,
+      loadingText: "正在加载常规已归档报告..."
+    };
+  }
 
   async function loadOutputPatientsGroup(cfg) {
     try {
+      initOutputDefaultFilters();
       cfg.listEl.innerHTML = `<div class="patient-list-empty">${cfg.loadingText}</div>`;
       const params = new URLSearchParams();
       params.set("type", cfg.type);
       params.set("prefixes", getPrefixGroupParam(cfg.pfxAllEl, cfg.pfxChks));
+      params.set("include_rearchive", (cfg.includeRearchiveEl && cfg.includeRearchiveEl.checked) ? "1" : "0");
       if (cfg.repStartEl && cfg.repStartEl.value) params.set("report_start_date", cfg.repStartEl.value);
       if (cfg.repEndEl && cfg.repEndEl.value) params.set("report_end_date", cfg.repEndEl.value);
+      if (cfg.revStartEl && cfg.revStartEl.value) params.set("review_start_date", cfg.revStartEl.value);
+      if (cfg.revEndEl && cfg.revEndEl.value) params.set("review_end_date", cfg.revEndEl.value);
+      if (cfg.genStartEl && cfg.genStartEl.value) params.set("ihc_created_start_date", cfg.genStartEl.value);
+      if (cfg.genEndEl && cfg.genEndEl.value) params.set("ihc_created_end_date", cfg.genEndEl.value);
       if (cfg.subStartEl && cfg.subStartEl.value) params.set("sub_start_date", cfg.subStartEl.value);
       if (cfg.subEndEl && cfg.subEndEl.value) params.set("sub_end_date", cfg.subEndEl.value);
 
@@ -4132,57 +4312,27 @@ function startApp() {
         }
         cfg.badgeEl.textContent = `${list.length} 人`;
         renderOutputList(cfg.listEl, list, cfg.type);
+        return list;
       } else {
         cfg.listEl.innerHTML = `<div class="patient-list-empty" style="color: var(--danger);">${data.error}</div>`;
+        return [];
       }
     } catch (e) {
       cfg.listEl.innerHTML = `<div class="patient-list-empty" style="color: var(--danger);">加载异常: ${e.message}</div>`;
+      return [];
     }
   }
 
   function loadOutputRegularPatients() {
-    return loadOutputPatientsGroup({
-      type: "regular",
-      listEl: outputRegPatientList,
-      badgeEl: outputRegCountBadge,
-      pfxAllEl: outputRegPfxAll,
-      pfxChks: outputRegPfxChks,
-      repStartEl: outputRegReportStart,
-      repEndEl: outputRegReportEnd,
-      subStartEl: outputRegSubStart,
-      subEndEl: outputRegSubEnd,
-      loadingText: "正在加载常规已归档报告..."
-    });
+    return loadOutputPatientsGroup(getOutputGroupConfig("regular"));
   }
 
   function loadOutputSpecialPatients() {
-    return loadOutputPatientsGroup({
-      type: "special",
-      listEl: outputSpecPatientList,
-      badgeEl: outputSpecCountBadge,
-      pfxAllEl: outputSpecPfxAll,
-      pfxChks: outputSpecPfxChks,
-      repStartEl: outputSpecReportStart,
-      repEndEl: outputSpecReportEnd,
-      subStartEl: outputSpecSubStart,
-      subEndEl: outputSpecSubEnd,
-      loadingText: "正在加载特殊审核完成报告..."
-    });
+    return loadOutputPatientsGroup(getOutputGroupConfig("special"));
   }
 
   function loadOutputIhcPatients() {
-    return loadOutputPatientsGroup({
-      type: "ihc",
-      listEl: outputIhcPatientList,
-      badgeEl: outputIhcCountBadge,
-      pfxAllEl: outputIhcPfxAll,
-      pfxChks: outputIhcPfxChks,
-      repStartEl: outputIhcReportStart,
-      repEndEl: outputIhcReportEnd,
-      subStartEl: outputIhcSubStart,
-      subEndEl: outputIhcSubEnd,
-      loadingText: "正在加载免疫组化已归档报告..."
-    });
+    return loadOutputPatientsGroup(getOutputGroupConfig("ihc"));
   }
 
   // Render items in Output list
@@ -4207,12 +4357,17 @@ function startApp() {
       let statusBadge = "";
       if (isSpecial) {
         statusBadge = `<span class="badge-status badge-approved" style="font-size: 11px;">✓ 完成审核</span>`;
+        if (p.archived === 2) {
+          statusBadge += ` <span class="badge-status badge-rearchive" style="font-size: 11px;">需重新归档</span>`;
+        }
       } else if (isIhc) {
         statusBadge = p.archived === 2
           ? `<span class="badge-status badge-rearchive" style="font-size: 11px;">需重新归档</span>`
           : `<span class="badge-status badge-ihc" style="font-size: 11px;">🧪 免疫组化报告</span>`;
       } else {
-        statusBadge = `<span class="badge-status badge-archived" style="font-size: 11px;">已归档</span>`;
+        statusBadge = p.archived === 2
+          ? `<span class="badge-status badge-rearchive" style="font-size: 11px;">需重新归档</span>`
+          : `<span class="badge-status badge-archived" style="font-size: 11px;">已归档</span>`;
         if (p.is_needs_ihc === 1) {
           statusBadge += ` <span class="badge-status badge-ihc" style="font-size: 11px;">免疫组化</span>`;
         }
@@ -4220,6 +4375,10 @@ function startApp() {
       if (hasOutExtMod) {
         statusBadge += ` ${renderExternalModBadge(p, isIhc)}`;
       }
+
+      const extraDateMeta = isSpecial && p.review_completed_date
+        ? `<span>审核完成: ${p.review_completed_date}</span>`
+        : (isIhc && p.ihc_created_date ? `<span>组化生成: ${p.ihc_created_date}</span>` : "");
 
       card.innerHTML = `
         <div class="output-item-header">
@@ -4232,6 +4391,7 @@ function startApp() {
         <div class="output-item-meta">
           <span>${p.gender || "-"} · ${ageStr}</span>
           <span>日期: ${repDate}</span>
+          ${extraDateMeta}
           ${p.review_doctor ? `<span>审核: ${p.review_doctor}</span>` : ""}
         </div>
         <div class="output-item-diag" title="${diagStr}">
@@ -4404,6 +4564,14 @@ function startApp() {
     onReload: loadOutputSpecialPatients
   });
   bindRangeQuickDateButtons({
+    startEl: outputSpecReviewStart,
+    endEl: outputSpecReviewEnd,
+    btnTodayEl: btnOutputSpecRevToday,
+    btnWeekEl: btnOutputSpecRevWeek,
+    btnAllEl: btnOutputSpecRevAll,
+    onReload: loadOutputSpecialPatients
+  });
+  bindRangeQuickDateButtons({
     startEl: outputSpecSubStart,
     endEl: outputSpecSubEnd,
     btnAllEl: btnOutputSpecSubAll,
@@ -4420,11 +4588,23 @@ function startApp() {
     onReload: loadOutputIhcPatients
   });
   bindRangeQuickDateButtons({
+    startEl: outputIhcGenStart,
+    endEl: outputIhcGenEnd,
+    btnTodayEl: btnOutputIhcGenToday,
+    btnWeekEl: btnOutputIhcGenWeek,
+    btnAllEl: btnOutputIhcGenAll,
+    onReload: loadOutputIhcPatients
+  });
+  bindRangeQuickDateButtons({
     startEl: outputIhcSubStart,
     endEl: outputIhcSubEnd,
     btnAllEl: btnOutputIhcSubAll,
     onReload: loadOutputIhcPatients
   });
+
+  if (outputRegIncludeRearchive) outputRegIncludeRearchive.addEventListener("change", loadOutputRegularPatients);
+  if (outputSpecIncludeRearchive) outputSpecIncludeRearchive.addEventListener("change", loadOutputSpecialPatients);
+  if (outputIhcIncludeRearchive) outputIhcIncludeRearchive.addEventListener("change", loadOutputIhcPatients);
 
   if (btnOutputRegQuery) btnOutputRegQuery.addEventListener("click", loadOutputRegularPatients);
   if (btnOutputSpecQuery) btnOutputSpecQuery.addEventListener("click", loadOutputSpecialPatients);
@@ -4433,28 +4613,25 @@ function startApp() {
   btnRefreshOutputSpec.addEventListener("click", loadOutputSpecialPatients);
   if (btnRefreshOutputIhc) btnRefreshOutputIhc.addEventListener("click", loadOutputIhcPatients);
 
-  async function runBatchPrintToday(reportType, pfxAllEl, pfxChks, btnEl, emptyMsg, confirmLabel) {
+  async function runBatchPrintFilteredList(groupCfg, btnEl, emptyMsg, confirmLabel) {
     btnEl.disabled = true;
-    btnEl.innerHTML = `<span>⏳ 正在检索今日报告...</span>`;
+    btnEl.innerHTML = `<span>⏳ 正在检索当前列表报告...</span>`;
     try {
-      const pfx = getPrefixGroupParam(pfxAllEl, pfxChks);
-      const res = await fetch(`/api/output/patients?type=${encodeURIComponent(reportType)}&prefixes=${encodeURIComponent(pfx)}&today_only=1`);
-      const data = await res.json();
-      const todayList = data.patients || [];
+      const targetList = await loadOutputPatientsGroup(groupCfg);
 
-      if (!todayList.length) {
+      if (!targetList.length) {
         showToast(emptyMsg, "error");
         return;
       }
-      if (!confirm(`检测到今日共有 ${todayList.length} 份${confirmLabel}，确定要全部调用Word打印（仅打印第1页）吗？`)) {
+      if (!confirm(`检测到当前筛选列表共有 ${targetList.length} 份${confirmLabel}，确定要全部调用Word打印（仅打印第1页）吗？`)) {
         return;
       }
 
-      btnEl.innerHTML = `<span>⏳ 正在批量打印 ${todayList.length} 份...</span>`;
+      btnEl.innerHTML = `<span>⏳ 正在批量打印 ${targetList.length} 份...</span>`;
       const printRes = await fetch("/api/output/batch_print", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ pathology_nos: todayList.map(p => p.pathology_no), report_type: reportType })
+        body: JSON.stringify({ pathology_nos: targetList.map(p => p.pathology_no), report_type: groupCfg.type })
       });
       const printData = await printRes.json();
       if (printData.success && printData.direct_printed) {
@@ -4466,24 +4643,24 @@ function startApp() {
       showToast("请求失败: " + err.message, "error");
     } finally {
       btnEl.disabled = false;
-      btnEl.innerHTML = `<span>🖨️ 一键打印今日已归档报告 (第1页)</span>`;
+      btnEl.innerHTML = `<span>🖨️ 一键打印列表中的所有报告 (第1页)</span>`;
     }
   }
 
-  // Batch Print Today Regular
+  // Batch Print Filtered Regular
   btnOutputRegPrintToday.addEventListener("click", () => {
-    runBatchPrintToday("regular", outputRegPfxAll, outputRegPfxChks, btnOutputRegPrintToday, "未找到今日已归档的常规报告单", "已归档常规报告");
+    runBatchPrintFilteredList(getOutputGroupConfig("regular"), btnOutputRegPrintToday, "当前筛选条件下未找到常规报告单", "常规报告");
   });
 
-  // Batch Print Today Special
+  // Batch Print Filtered Special
   btnOutputSpecPrintToday.addEventListener("click", () => {
-    runBatchPrintToday("special", outputSpecPfxAll, outputSpecPfxChks, btnOutputSpecPrintToday, "未找到今日已归档的特殊审核完成报告", "特殊审核完成报告");
+    runBatchPrintFilteredList(getOutputGroupConfig("special"), btnOutputSpecPrintToday, "当前筛选条件下未找到特殊审核完成报告", "特殊审核完成报告");
   });
 
-  // Batch Print Today IHC
+  // Batch Print Filtered IHC
   if (btnOutputIhcPrintToday) {
     btnOutputIhcPrintToday.addEventListener("click", () => {
-      runBatchPrintToday("ihc", outputIhcPfxAll, outputIhcPfxChks, btnOutputIhcPrintToday, "未找到今日已归档的免疫组化报告", "已归档免疫组化报告");
+      runBatchPrintFilteredList(getOutputGroupConfig("ihc"), btnOutputIhcPrintToday, "当前筛选条件下未找到免疫组化报告", "免疫组化报告");
     });
   }
 

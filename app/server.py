@@ -101,7 +101,8 @@ from app.database import (
     revoke_patient_archive_db,
     revoke_patient_approval_db,
     get_patients_for_signing_sheet,
-    get_today_batch_archivable_patients
+    get_today_batch_archivable_patients,
+    get_all_batch_archivable_patients
 )
 from app.template_manager import (
     load_text_templates,
@@ -930,10 +931,22 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
             rep_date = query.get("report_date", [None])[0]
             sub_date = query.get("submission_date", [None])[0]
             kw = query.get("keyword", [None])[0]
+            progress_filter = query.get("progress_filter", [None])[0]
+            flag_filter = query.get("flag_filter", [None])[0]
+            is_ext_filter = str(progress_filter or "").strip().upper() == "EXTERNAL_MOD"
             patients = get_patients_for_report_making(
-                db_path, date_raw=d_raw, keyword=kw, report_date=rep_date, submission_date=sub_date
+                db_path,
+                date_raw=d_raw,
+                keyword=kw,
+                report_date=rep_date,
+                submission_date=sub_date,
+                progress_filter=progress_filter,
+                flag_filter=flag_filter,
+                limit=None if is_ext_filter else 200
             )
             patients = _attach_sync_flags_list(work_dir, db_path, patients)
+            if is_ext_filter:
+                patients = [p for p in patients if p.get("external_modified")][:200]
             self.send_json({"success": True, "patients": patients, "count": len(patients)})
             return
 
@@ -944,12 +957,14 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
                 return
             inc = query.get("include_approved", ["0"])[0]
             include_approved = inc in ["1", "true", "True"]
+            status_filter = query.get("status_filter", [None])[0]
             rep_date = query.get("report_date", [None])[0]
             sub_date = query.get("submission_date", [None])[0]
             kw = query.get("keyword", [None])[0]
             patients = get_patients_for_review(
                 db_path, include_approved=include_approved,
-                report_date=rep_date, submission_date=sub_date, keyword=kw
+                report_date=rep_date, submission_date=sub_date, keyword=kw,
+                status_filter=status_filter
             )
             enriched = [_attach_sync_flags(work_dir, db_path, _attach_review_photo_dir(work_dir, p)) for p in patients]
             self.send_json({"success": True, "patients": enriched, "count": len(enriched)})
@@ -1101,23 +1116,38 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
             rep_end = query.get("report_end_date", [None])[0]
             sub_start = query.get("sub_start_date", [None])[0]
             sub_end = query.get("sub_end_date", [None])[0]
+            rev_start = query.get("review_start_date", [None])[0]
+            rev_end = query.get("review_end_date", [None])[0]
+            ihc_gen_start = query.get("ihc_created_start_date", [None])[0]
+            ihc_gen_end = query.get("ihc_created_end_date", [None])[0]
+            include_rearch = query["include_rearchive"][0] in ["1", "true", "True"] if "include_rearchive" in query else True
 
+            common_kwargs = {
+                "prefix": prefix_val,
+                "today_only": today_only_val,
+                "prefixes": prefixes_list,
+                "report_start_date": rep_start,
+                "report_end_date": rep_end,
+                "sub_start_date": sub_start,
+                "sub_end_date": sub_end,
+                "include_rearchive": include_rearch,
+            }
             if out_type == "special":
-                fn = get_output_special_approved_patients
+                patients = get_output_special_approved_patients(
+                    db_path,
+                    review_start_date=rev_start,
+                    review_end_date=rev_end,
+                    **common_kwargs
+                )
             elif out_type == "ihc":
-                fn = get_output_ihc_patients
+                patients = get_output_ihc_patients(
+                    db_path,
+                    ihc_created_start_date=ihc_gen_start,
+                    ihc_created_end_date=ihc_gen_end,
+                    **common_kwargs
+                )
             else:
-                fn = get_output_regular_patients
-            patients = fn(
-                db_path,
-                prefix=prefix_val,
-                today_only=today_only_val,
-                prefixes=prefixes_list,
-                report_start_date=rep_start,
-                report_end_date=rep_end,
-                sub_start_date=sub_start,
-                sub_end_date=sub_end
-            )
+                patients = get_output_regular_patients(db_path, **common_kwargs)
             patients = _attach_sync_flags_list(work_dir, db_path, patients)
             self.send_json({"success": True, "patients": patients, "count": len(patients)})
             return
@@ -1553,23 +1583,13 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
             })
             return
 
-        # 8.1 Batch Archive Today's Saved-Unarchived Reports in Report Making
-        if path == "/api/reports/batch_archive_today":
-            if not cfg.get("initialized"):
-                self.send_error_json("系统尚未初始化工作目录")
-                return
-
-            today_str = (body.get("date") or "").strip() or datetime.now().strftime("%Y-%m-%d")
+        def _run_batch_archive(candidates, empty_msg, success_msg_fn, extra_meta=None):
             dry_run = bool(body.get("dry_run", False))
-            candidates = [
-                p for p in get_today_batch_archivable_patients(db_path, today_str=today_str)
-                if p.get("final_report_path") and os.path.exists(p.get("final_report_path"))
-            ]
-
+            extra = dict(extra_meta or {})
             if dry_run:
                 self.send_json({
                     "success": True,
-                    "today": today_str,
+                    **extra,
                     "count": len(candidates),
                     "candidates": [
                         {
@@ -1577,7 +1597,8 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
                             "name": p["name"],
                             "review_status": p.get("review_status", ""),
                             "is_needs_ihc": p.get("is_needs_ihc", 0),
-                            "archived": p.get("archived", 0)
+                            "archived": p.get("archived", 0),
+                            "report_date_raw": p.get("report_date_raw", ""),
                         }
                         for p in candidates
                     ]
@@ -1587,12 +1608,12 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
             if not candidates:
                 self.send_json({
                     "success": True,
-                    "today": today_str,
+                    **extra,
                     "archived_count": 0,
                     "failed_count": 0,
                     "archived_nos": [],
                     "failed": [],
-                    "message": "今日暂无可归档的已保存未归档报告（普通及仅免疫组化）"
+                    "message": empty_msg
                 })
                 return
 
@@ -1621,7 +1642,7 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
                     failed.append(fail_item)
 
             if archived_nos and not failed:
-                msg = f"今日已成功批量归档 {len(archived_nos)} 份已保存报告！"
+                msg = success_msg_fn(len(archived_nos))
             elif archived_nos and failed:
                 msg = f"批量归档部分完成：成功 {len(archived_nos)} 份，失败 {len(failed)} 份"
             else:
@@ -1629,7 +1650,7 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
 
             resp_payload = {
                 "success": len(archived_nos) > 0,
-                "today": today_str,
+                **extra,
                 "archived_count": len(archived_nos),
                 "failed_count": len(failed),
                 "archived_nos": archived_nos,
@@ -1644,6 +1665,41 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
                     "modified_files": failed[0].get("modified_files", []),
                 })
             self.send_json(resp_payload, status=200 if archived_nos else 409)
+
+        # 8.1 Batch Archive Today's Saved-Unarchived Reports in Report Making
+        if path == "/api/reports/batch_archive_today":
+            if not cfg.get("initialized"):
+                self.send_error_json("系统尚未初始化工作目录")
+                return
+
+            today_str = (body.get("date") or "").strip() or datetime.now().strftime("%Y-%m-%d")
+            candidates = [
+                p for p in get_today_batch_archivable_patients(db_path, today_str=today_str)
+                if p.get("final_report_path") and os.path.exists(p.get("final_report_path"))
+            ]
+            _run_batch_archive(
+                candidates,
+                empty_msg="今日暂无可归档的已保存未归档报告（普通及仅免疫组化）",
+                success_msg_fn=lambda n: f"今日已成功批量归档 {n} 份已保存报告！",
+                extra_meta={"today": today_str}
+            )
+            return
+
+        # 8.2 Batch Archive All Archivable Reports in Report Making (unarchived saved, approved unarchived, needs re-archive)
+        if path == "/api/reports/batch_archive_all":
+            if not cfg.get("initialized"):
+                self.send_error_json("系统尚未初始化工作目录")
+                return
+
+            candidates = [
+                p for p in get_all_batch_archivable_patients(db_path)
+                if p.get("final_report_path") and os.path.exists(p.get("final_report_path"))
+            ]
+            _run_batch_archive(
+                candidates,
+                empty_msg="暂无可归档的报告（含已保存未归档、已审核未归档、需重新归档）",
+                success_msg_fn=lambda n: f"已成功一键归档全部 {n} 份可归档报告！"
+            )
             return
 
         def _save_review_report_internal(req_body):
@@ -1843,9 +1899,10 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
                 return
 
             approved_p = _attach_review_photo_dir(work_dir, mark_patient_approved(db_path, p_no))
+            approved_p = _attach_sync_flags(work_dir, db_path, approved_p)
             self.send_json({
                 "success": True,
-                "message": f"患者 [{patient['name']}] (病理号: {p_no}) 已标注为【完成审核】，请至【报告制作】模块完成归档！",
+                "message": f"患者 [{patient['name']}] (病理号: {p_no}) 已标注为【完成审核】！",
                 "patient": approved_p
             })
             return
@@ -1898,6 +1955,7 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
                 "review_doctor": patient.get("review_doctor") or cfg.get("review_doctor", "李主任"),
                 "report_date": patient.get("report_date", ""),
                 "report_date_raw": patient.get("report_date_raw", ""),
+                "ihc_created_date_raw": body.get("ihc_created_date_raw") or datetime.now().strftime("%Y-%m-%d"),
                 "microscopic_desc": patient.get("microscopic_desc") or doc_details.get("microscopic_desc", ""),
                 "pathology_diag": patient.get("pathology_diag") or doc_details.get("pathology_diag", ""),
                 "selected_images": pkg["selected_images"],
