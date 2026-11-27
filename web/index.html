@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>皮肤病理报告系统</title>
-  <link rel="stylesheet" href="css/style.css?v=2.7">
+  <link rel="stylesheet" href="css/style.css?v=2.8">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🔬</text></svg>">
 </head>
 <body>
@@ -1326,6 +1326,9 @@
       <div class="card search-bar-card">
         <div class="card-header">
           <div class="card-title">🔍 病历条件查询与综合筛选</div>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-search" title="刷新列表并检测外部Word文件修改">
+            🔄 刷新列表
+          </button>
         </div>
         <div class="card-body">
           <form id="search-form">
@@ -1494,6 +1497,9 @@
               <div class="form-group">
                 <label class="form-label" for="setting-work-dir">工作目录路径</label>
                 <input type="text" id="setting-work-dir" class="form-control" placeholder="D:\AIagent\project\dermatology-system\工作目录">
+                <select id="setting-work-dir-history" class="form-control setting-history-select" aria-label="选择既往保存的工作目录">
+                  <option value="">-- 选择既往保存的工作目录 --</option>
+                </select>
                 <small style="color: var(--text-muted); margin-top: 4px;">
                   系统将按照“未归档报告”、“已归档报告”、“特殊患者归档”、“数据库”、“领取表”标准结构自动维护文件。
                 </small>
@@ -1506,16 +1512,24 @@
                 <div class="form-group">
                   <label class="form-label" for="setting-report-doc">报告医生</label>
                   <input type="text" id="setting-report-doc" class="form-control" placeholder="如：张医生">
+                  <select id="setting-report-doc-history" class="form-control setting-history-select" aria-label="选择既往保存的报告医生">
+                    <option value="">-- 选择既往保存的报告医生 --</option>
+                  </select>
                 </div>
                 <div class="form-group">
                   <label class="form-label" for="setting-review-doc">审核医生</label>
                   <input type="text" id="setting-review-doc" class="form-control" placeholder="如：李主任">
+                  <select id="setting-review-doc-history" class="form-control setting-history-select" aria-label="选择既往保存的审核医生">
+                    <option value="">-- 选择既往保存的审核医生 --</option>
+                  </select>
                 </div>
               </div>
             </div>
 
-            <div class="form-actions">
+            <div class="form-actions settings-form-actions">
               <button type="submit" class="btn btn-primary">💾 保存系统设置</button>
+              <button type="button" id="btn-setting-export-log" class="btn btn-secondary">📋 打印日志</button>
+              <button type="button" id="btn-setting-exit" class="btn btn-danger settings-exit-btn">🛑 彻底退出程序</button>
             </div>
           </form>
         </div>
@@ -1751,6 +1765,6 @@
   <div class="toast-container" id="toast-container"></div>
 
   <!-- Main JavaScript Logic -->
-  <script src="js/app.js?v=2.13"></script>
+  <script src="js/app.js?v=2.14"></script>
 </body>
 </html>

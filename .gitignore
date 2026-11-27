@@ -35,7 +35,10 @@ export_staging/
 *.sqlite3
 database.db
 config.json
+config_old.json
 .server_runtime.json
+log/
+*.log
 temp_*
 *.temp
 .temp_imgs/

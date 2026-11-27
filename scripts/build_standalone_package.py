@@ -130,14 +130,17 @@ def build_package():
     if os.path.exists(os.path.join(BASE_DIR, "README.md")):
         shutil.copy2(os.path.join(BASE_DIR, "README.md"), os.path.join(PACKAGE_DIR, "README.md"))
 
-    # Remove any runtime/config artifacts if accidentally present
-    for stale_name in (".server_runtime.json", "config.json"):
+    # Remove any runtime/config/log artifacts if accidentally present
+    for stale_name in (".server_runtime.json", "config.json", "config_old.json"):
         stale_path = os.path.join(PACKAGE_DIR, stale_name)
         if os.path.exists(stale_path):
             try:
                 os.remove(stale_path)
             except Exception:
                 pass
+    stale_log_dir = os.path.join(PACKAGE_DIR, "log")
+    if os.path.exists(stale_log_dir):
+        shutil.rmtree(stale_log_dir, ignore_errors=True)
 
     # 4. Generate Launcher Scripts in Package Root
     # Batch Launcher

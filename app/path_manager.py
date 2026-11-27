@@ -1407,6 +1407,42 @@ def locate_patient_all_paths(work_dir, patient_data, ihc_data=None):
 
     return paths
 
+
+ROLE_TO_PATH_KEY = {
+    "entry": "word_draft",
+    "draft_output": "word_final",
+    "archive": "archive_dir",
+    "draft_pending": "special_pending",
+    "draft_recut": "special_recut",
+    "draft_approved": "special_approved",
+    "ihc_draft": "special_ihc",
+    "ihc_archive": "ihc_archive_file",
+}
+
+
+def attach_sync_status_to_paths(paths_list, sync_res):
+    """Annotate locate_patient_all_paths() entries with per-directory external-modification status."""
+    all_mods = list((sync_res or {}).get("modified_files") or []) + list((sync_res or {}).get("ihc_modified_files") or [])
+    mods_by_key = {}
+    for m in all_mods:
+        pk = ROLE_TO_PATH_KEY.get(m.get("role"))
+        if pk:
+            mods_by_key.setdefault(pk, []).append(m)
+
+    annotated = []
+    for item in (paths_list or []):
+        it = dict(item)
+        mods = mods_by_key.get(it.get("key"), [])
+        it["external_modified"] = bool(mods)
+        it["external_modified_files"] = [m.get("filename", "") for m in mods if m.get("filename")]
+        it["external_modified_paths"] = [m.get("path", "") for m in mods if m.get("path")]
+        if mods and not it.get("exists") and mods[0].get("path"):
+            mod_p = mods[0]["path"]
+            it["path"] = mod_p if it.get("is_file") else os.path.dirname(mod_p)
+            it["exists"] = os.path.exists(it["path"])
+        annotated.append(it)
+    return annotated
+
 def delete_patient_all_files(work_dir, patient_data, ihc_data=None):
     """
     Deletes all files and directories related to the patient into Windows Recycle Bin:

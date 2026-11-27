@@ -363,6 +363,7 @@ function startApp() {
   const searchOutpatientNoInput = document.getElementById("search-outpatient-no");
   const searchKeywordInput = document.getElementById("search-keyword");
   const btnResetSearch = document.getElementById("btn-reset-search");
+  const btnRefreshSearch = document.getElementById("btn-refresh-search");
   const searchCountBadge = document.getElementById("search-count-badge");
   const searchResultsTbody = document.getElementById("search-results-tbody");
 
@@ -380,6 +381,11 @@ function startApp() {
   const settingWorkDir = document.getElementById("setting-work-dir");
   const settingReportDoc = document.getElementById("setting-report-doc");
   const settingReviewDoc = document.getElementById("setting-review-doc");
+  const settingWorkDirHistory = document.getElementById("setting-work-dir-history");
+  const settingReportDocHistory = document.getElementById("setting-report-doc-history");
+  const settingReviewDocHistory = document.getElementById("setting-review-doc-history");
+  const btnSettingExportLog = document.getElementById("btn-setting-export-log");
+  const btnSettingExit = document.getElementById("btn-setting-exit");
 
   // Preview Modal Elements
   const reportPreviewModal = document.getElementById("report-preview-modal");
@@ -712,9 +718,96 @@ function startApp() {
       } else if (targetId === "tab-signing") {
         initSigningDateRange();
         loadSigningCandidates();
+      } else if (targetId === "tab-settings") {
+        refreshSettingsHistory();
       }
     });
   });
+
+  // ================= Settings History / Log / Exit Helpers =================
+  function populateSettingHistorySelect(selectEl, inputEl, items, defaultLabel) {
+    if (!selectEl) return;
+    const list = Array.isArray(items) ? items : [];
+    selectEl.innerHTML = "";
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = list.length > 0 ? defaultLabel : "-- 暂无既往保存记录 --";
+    selectEl.appendChild(placeholder);
+
+    list.forEach((val) => {
+      const opt = document.createElement("option");
+      opt.value = val;
+      opt.textContent = val;
+      selectEl.appendChild(opt);
+    });
+
+    const currentVal = inputEl ? inputEl.value.trim() : "";
+    if (currentVal && list.includes(currentVal)) {
+      selectEl.value = currentVal;
+    } else {
+      selectEl.value = "";
+    }
+  }
+
+  function renderSettingsHistory(historyObj) {
+    const h = historyObj || {};
+    populateSettingHistorySelect(settingWorkDirHistory, settingWorkDir, h.work_dir, "-- 选择既往保存的工作目录 --");
+    populateSettingHistorySelect(settingReportDocHistory, settingReportDoc, h.report_doctor, "-- 选择既往保存的报告医生 --");
+    populateSettingHistorySelect(settingReviewDocHistory, settingReviewDoc, h.review_doctor, "-- 选择既往保存的审核医生 --");
+  }
+
+  async function refreshSettingsHistory() {
+    try {
+      const res = await fetch("/api/config");
+      const data = await res.json();
+      if (data && data.success) {
+        state.configHistory = data.history || {};
+        renderSettingsHistory(state.configHistory);
+      }
+    } catch (err) {
+      console.error("refreshSettingsHistory error:", err);
+    }
+  }
+
+  function bindSettingHistoryControl(inputEl, selectEl) {
+    if (!inputEl || !selectEl) return;
+    selectEl.addEventListener("change", () => {
+      if (selectEl.value) {
+        inputEl.value = selectEl.value;
+        inputEl.focus();
+      }
+    });
+    inputEl.addEventListener("input", () => {
+      const trimmed = inputEl.value.trim();
+      let matched = false;
+      for (let i = 0; i < selectEl.options.length; i++) {
+        const opt = selectEl.options[i];
+        if (opt.value && opt.value === trimmed) {
+          matched = true;
+          break;
+        }
+      }
+      selectEl.value = matched ? trimmed : "";
+    });
+  }
+
+  bindSettingHistoryControl(settingWorkDir, settingWorkDirHistory);
+  bindSettingHistoryControl(settingReportDoc, settingReportDocHistory);
+  bindSettingHistoryControl(settingReviewDoc, settingReviewDocHistory);
+
+  function renderExitedSystemScreen(titleText, descText, iconChar = "🛑") {
+    document.title = "系统已安全退出 - 皮肤病理报告系统";
+    document.body.innerHTML = `
+      <div style="display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; font-family: sans-serif; background: #f8fafc; color: #334155; text-align: center; padding: 20px;">
+        <h2 style="color: #475569; margin-bottom: 12px; font-size: 24px;">${iconChar} ${titleText}</h2>
+        <p style="color: #64748b; font-size: 15px; max-width: 520px; line-height: 1.7;">${descText}</p>
+      </div>
+    `;
+    try {
+      window.open("", "_self");
+      window.close();
+    } catch (e) {}
+  }
 
   // ================= Init System Status =================
   async function checkSystemStatus() {
@@ -723,6 +816,7 @@ function startApp() {
       const data = await res.json();
       state.initialized = data.initialized;
       state.config = data;
+      state.configHistory = data.config_history || {};
 
       if (!data.initialized) {
         setupWizardModal.style.display = "flex";
@@ -732,6 +826,7 @@ function startApp() {
         if (wizWorkDir && data.work_dir) wizWorkDir.value = data.work_dir;
         if (wizRepDoc && data.report_doctor) wizRepDoc.value = data.report_doctor;
         if (wizRevDoc && data.review_doctor) wizRevDoc.value = data.review_doctor;
+        renderSettingsHistory(state.configHistory);
       } else {
         setupWizardModal.style.display = "none";
         currentWorkdirDisplay.textContent = data.work_dir ? data.work_dir.split(/[\\/]/).pop() : "已连接工作目录";
@@ -741,6 +836,7 @@ function startApp() {
         settingWorkDir.value = data.work_dir || "";
         settingReportDoc.value = data.report_doctor || "";
         settingReviewDoc.value = data.review_doctor || "";
+        renderSettingsHistory(state.configHistory);
 
         // Default date to today
         const todayStr = data.today || formatLocalIsoDate();
@@ -810,6 +906,10 @@ function startApp() {
       });
       const data = await res.json();
       if (data.success) {
+        if (data.history) {
+          state.configHistory = data.history;
+          renderSettingsHistory(state.configHistory);
+        }
         showToast("系统设置已更新！", "success");
         checkSystemStatus();
       } else {
@@ -819,6 +919,57 @@ function startApp() {
       showToast("请求失败: " + err.message, "error");
     }
   });
+
+  if (btnSettingExportLog) {
+    btnSettingExportLog.addEventListener("click", async () => {
+      const origText = btnSettingExportLog.textContent;
+      btnSettingExportLog.disabled = true;
+      btnSettingExportLog.textContent = "⏳ 正在生成日志...";
+      try {
+        const res = await fetch("/api/system/export_log", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({})
+        });
+        const data = await res.json();
+        if (data && data.success) {
+          alert(`✅ 后台详细调试日志已成功生成！\n\n文件名称：${data.filename || ""}\n日志路径：${data.log_path || ""}`);
+        } else {
+          alert("❌ 生成日志失败：" + ((data && data.error) || "未知错误"));
+        }
+      } catch (err) {
+        alert("❌ 生成日志请求异常：" + err.message);
+      } finally {
+        btnSettingExportLog.disabled = false;
+        btnSettingExportLog.textContent = origText;
+      }
+    });
+  }
+
+  if (btnSettingExit) {
+    btnSettingExit.addEventListener("click", async () => {
+      const okExit = confirm(
+        "⚠️ 确定要彻底退出皮肤病理报告系统吗？\n\n" +
+        "重要提醒：退出前请确认您已保存所有未保存的内容（包括正在录入的患者信息、编辑中的病理报告、审核或免疫组化修改等），未保存的页面修改将会丢失！\n\n" +
+        "点击【确定】将立即停止后台服务并关闭系统程序。"
+      );
+      if (!okExit) return;
+
+      btnSettingExit.disabled = true;
+      btnSettingExit.textContent = "⏳ 正在彻底退出...";
+      try {
+        await fetch("/api/system/exit", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({})
+        });
+      } catch (e) {}
+      renderExitedSystemScreen(
+        "已彻底退出皮肤病理报告系统",
+        "系统所有前台会话与后台服务进程已安全终止。如当前浏览器标签页未自动关闭，您可以直接手动关闭此窗口。"
+      );
+    });
+  }
 
   // ================= Pathology No & Real-time Validation =================
   async function fetchNextPathologyNo() {
@@ -1394,7 +1545,8 @@ function startApp() {
   });
 
   // ================= Search Workspace Logic (Requirement 2) =================
-  async function doSearch() {
+  async function doSearch(options = {}) {
+    const showRefreshToast = !!(options && options.showRefreshToast);
     const params = new URLSearchParams();
     if (searchReportStartDateInput && searchReportStartDateInput.value) params.append("report_start_date", searchReportStartDateInput.value);
     if (searchReportEndDateInput && searchReportEndDateInput.value) params.append("report_end_date", searchReportEndDateInput.value);
@@ -1410,10 +1562,19 @@ function startApp() {
     if (searchKeywordInput && searchKeywordInput.value.trim()) params.append("keyword", searchKeywordInput.value.trim());
 
     try {
-      const res = await fetch(`/api/patients/search?${params.toString()}`);
+      const res = await fetch(`/api/patients/search?${params.toString()}`, { cache: "no-store" });
       const data = await res.json();
       if (data.success) {
-        renderSearchResults(data.patients || []);
+        const patients = data.patients || [];
+        renderSearchResults(patients);
+        if (showRefreshToast) {
+          const extCount = patients.filter(p => p.external_modified || p.ihc_external_modified).length;
+          if (extCount > 0) {
+            showToast(`列表已刷新（共 ${patients.length} 条），检测到 ${extCount} 条外部Word修改！`, "info");
+          } else {
+            showToast(`列表已刷新（共 ${patients.length} 条），状态与文件已同步至最新！`, "success");
+          }
+        }
       }
     } catch (e) {
       showToast("查询异常: " + e.message, "error");
@@ -1446,6 +1607,19 @@ function startApp() {
     e.preventDefault();
     doSearch();
   });
+
+  if (btnRefreshSearch) {
+    btnRefreshSearch.addEventListener("click", async () => {
+      btnRefreshSearch.disabled = true;
+      btnRefreshSearch.innerHTML = `<span>⏳ 刷新检测中...</span>`;
+      try {
+        await doSearch({ showRefreshToast: true });
+      } finally {
+        btnRefreshSearch.disabled = false;
+        btnRefreshSearch.innerHTML = `🔄 刷新列表`;
+      }
+    });
+  }
 
   // One-click cancel all filters (Requirement 2)
   btnResetSearch.addEventListener("click", () => {
@@ -1482,6 +1656,7 @@ function startApp() {
 
     patients.forEach(p => {
       const tr = document.createElement("tr");
+      tr.dataset.pathologyNo = p.pathology_no || "";
 
       const sitesStr = Array.isArray(p.biopsy_sites) ? p.biopsy_sites.join("；") : (p.biopsy_sites || "-");
 
@@ -1496,9 +1671,17 @@ function startApp() {
       } else if (!statusHtml) {
         statusHtml = `<span style="color: var(--text-muted); font-size: 11px;">未归档</span>`;
       }
-      if (p.external_modified || p.ihc_external_modified) {
+      const hasExtMod = !!(p.external_modified || p.ihc_external_modified);
+      if (hasExtMod) {
         statusHtml += ` <span class="badge-status badge-external-mod" title="检测到磁盘 Word 已在外部修改">⚠️ Word已外改</span>`;
       }
+      const extModFiles = []
+        .concat(Array.isArray(p.external_modified_files) ? p.external_modified_files : [])
+        .concat(Array.isArray(p.ihc_external_modified_files) ? p.ihc_external_modified_files : []);
+      const extLabels = extModFiles.map(m => m.label).filter(Boolean).join("、");
+      const pathsBtnTitle = hasExtMod
+        ? `检测到外部Word修改${extLabels ? `（${extLabels}）` : ""}，点击查看具体发生外改的目录与文件`
+        : "查看并定位报告涉及的所有文件夹与文件";
 
       tr.innerHTML = `
         <td style="font-weight: 600; font-family: monospace; color: var(--primary);">${p.pathology_no}</td>
@@ -1515,8 +1698,8 @@ function startApp() {
             <button class="btn btn-secondary btn-tbl-edit" title="修改患者基本信息">✏️ 信息</button>
             <button class="btn btn-secondary btn-tbl-making" title="进入制作工作区编辑报告" style="color: #0284c7; border-color: #bae6fd; background: #f0f9ff;">🔬 制作</button>
             <button class="btn btn-secondary btn-tbl-preview" title="预览Word报告">👁️ 预览</button>
-            <button class="btn btn-secondary btn-tbl-paths" title="查看并定位报告涉及的所有文件夹与文件">📂 目录</button>
-            <button class="btn btn-secondary btn-tbl-status" title="修改审核/归档等各种状态并同步文件夹">🏷️ 状态</button>
+            <button class="btn btn-secondary btn-tbl-paths${hasExtMod ? " btn-tbl-paths-ext" : ""}" title="${pathsBtnTitle}">📂 目录</button>
+            <button class="btn btn-secondary btn-tbl-status" title="修改审核/归档等各种状态并同步文件夹">🏷️ 修改状态</button>
             <button class="btn btn-secondary btn-tbl-delete" title="彻底删除报告及所有相关目录" style="color: #dc2626; border-color: #fecaca; background: #fef2f2;">🗑️ 删除</button>
           </div>
         </td>
@@ -1573,15 +1756,42 @@ function startApp() {
     patientPathsModal.style.display = "flex";
 
     try {
-      const res = await fetch(`/api/patients/${encodeURIComponent(pathologyNo)}/paths`);
+      const res = await fetch(`/api/patients/${encodeURIComponent(pathologyNo)}/paths`, { cache: "no-store" });
       const data = await res.json();
       if (data.success) {
         renderPatientPathsList(data.paths);
+        if (data.patient) {
+          syncSearchRowExternalState(data.patient);
+        }
       } else {
         pathsModalList.innerHTML = `<div style="color: red; padding: 20px;">检索失败: ${data.error}</div>`;
       }
     } catch (e) {
       pathsModalList.innerHTML = `<div style="color: red; padding: 20px;">请求异常: ${e.message}</div>`;
+    }
+  }
+
+  function syncSearchRowExternalState(patient) {
+    if (!patient || !patient.pathology_no || !searchResultsTbody) return;
+    const rows = searchResultsTbody.querySelectorAll("tr");
+    const targetRow = Array.from(rows).find(r => r.dataset.pathologyNo === patient.pathology_no);
+    if (!targetRow) return;
+    const hasExtMod = !!(patient.external_modified || patient.ihc_external_modified);
+    const pathsBtn = targetRow.querySelector(".btn-tbl-paths");
+    if (pathsBtn) {
+      pathsBtn.classList.toggle("btn-tbl-paths-ext", hasExtMod);
+      pathsBtn.title = hasExtMod
+        ? "检测到外部Word修改！点击查看具体发生外改的目录与文件"
+        : "查看并定位报告涉及的所有文件夹与文件";
+    }
+    const statusCell = targetRow.children && targetRow.children[8];
+    if (statusCell) {
+      const existingExt = statusCell.querySelector(".badge-external-mod");
+      if (hasExtMod && !existingExt) {
+        statusCell.insertAdjacentHTML("beforeend", ` <span class="badge-status badge-external-mod" title="检测到磁盘 Word 已在外部修改">⚠️ Word已外改</span>`);
+      } else if (!hasExtMod && existingExt) {
+        existingExt.remove();
+      }
     }
   }
 
@@ -1596,18 +1806,25 @@ function startApp() {
 
     list.forEach(it => {
       const card = document.createElement("div");
-      card.className = "path-item-card";
+      const isExtMod = !!it.external_modified;
+      card.className = `path-item-card${isExtMod ? " path-item-external-mod" : ""}`;
       const exists = !!it.exists;
       const pathVal = it.path || "-";
-      const badge = exists
-        ? `<span class="path-badge-exists">✓ 存在</span>`
-        : `<span class="path-badge-missing">✕ 未生成</span>`;
+      const badge = isExtMod
+        ? `<span class="path-badge-external-mod">⚠️ 已外部修改</span>`
+        : (exists
+          ? `<span class="path-badge-exists">✓ 存在</span>`
+          : `<span class="path-badge-missing">✕ 未生成</span>`);
+      const modFilesNote = (isExtMod && Array.isArray(it.external_modified_files) && it.external_modified_files.length)
+        ? `<span class="path-ext-file-note">(${it.external_modified_files.join("、")})</span>`
+        : "";
 
       card.innerHTML = `
         <div class="path-item-info">
           <div class="path-item-header">
             <span class="path-item-title">${it.name}</span>
             ${badge}
+            ${modFilesNote}
           </div>
           <div class="path-item-val" title="${pathVal}">${pathVal}</div>
         </div>

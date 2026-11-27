@@ -14,11 +14,19 @@ import urllib.parse
 import mimetypes
 import socket
 import subprocess
+import traceback
 from datetime import datetime
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 from socketserver import ThreadingMixIn
 
-from app.config import load_config, save_config, update_config
+from app.config import (
+    load_config,
+    save_config,
+    update_config,
+    load_config_and_history,
+    record_config_history,
+)
+from app.app_logger import record_log, record_exception, is_stdout_teed, write_log_file
 from app.instance_lock import APP_ID, remove_runtime_info
 from app.path_manager import (
     ensure_workspace_structure,
@@ -35,6 +43,7 @@ from app.path_manager import (
     save_special_draft_queue,
     sync_review_overwrites,
     locate_patient_all_paths,
+    attach_sync_status_to_paths,
     delete_patient_all_files,
     sync_status_file_operations,
     sync_updated_report_to_special_archives,
@@ -590,6 +599,17 @@ class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
                 pass
         super().server_bind()
 
+    def handle_error(self, request, client_address):
+        _, exc_val, _ = sys.exc_info()
+        if isinstance(exc_val, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return
+        record_exception(exc=exc_val, source="httpd.handle_error", context=f"client={client_address}")
+        if sys.stderr is not None:
+            try:
+                super().handle_error(request, client_address)
+            except Exception:
+                pass
+
 class PathologyRequestHandler(SimpleHTTPRequestHandler):
     """Handles HTTP requests for Static files and REST API."""
 
@@ -599,16 +619,28 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
     def log_message(self, format, *args):
         # Concise logging with silent pythonw.exe (sys.stdout is None) protection
         try:
-            if sys.stdout is not None:
-                sys.stdout.write(f"[{datetime.now().strftime('%H:%M:%S')}] {args[0]} - {args[1]}\n")
+            msg = f"[{datetime.now().strftime('%H:%M:%S')}] {args[0]} - {args[1]}"
         except Exception:
-            pass
+            try:
+                msg = f"[{datetime.now().strftime('%H:%M:%S')}] {format % args}"
+            except Exception:
+                msg = f"[{datetime.now().strftime('%H:%M:%S')}] {format}"
+        try:
+            if not is_stdout_teed():
+                record_log(msg, level="HTTP", source="http")
+            if sys.stdout is not None:
+                sys.stdout.write(msg + "\n")
+        except Exception:
+            if not is_stdout_teed():
+                record_log(msg, level="HTTP", source="http")
 
     def send_json(self, data, status=200):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+        self.send_header("Pragma", "no-cache")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
@@ -664,6 +696,7 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
             try:
                 self.handle_api_get(path, query)
             except Exception as e:
+                record_exception(e, source=f"GET {path}", context="handle_api_get")
                 self.send_error_json(f"服务器内部错误: {str(e)}", status=500)
             return
 
@@ -763,6 +796,7 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
         except (PermissionError, FileExistsError) as pe:
             self.send_error_json(str(pe), status=409)
         except Exception as e:
+            record_exception(e, source=f"{self.command} {path}", context=error_prefix)
             self.send_error_json(f"{error_prefix}: {str(e)}", status=500)
 
     def do_POST(self):
@@ -794,6 +828,7 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
         db_path = get_database_path(work_dir) if work_dir else None
 
         if path == "/api/status":
+            cfg, config_history = load_config_and_history()
             today_str = datetime.now().strftime("%Y-%m-%d")
             self.send_json({
                 "success": True,
@@ -803,12 +838,14 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
                 "work_dir": cfg.get("work_dir", ""),
                 "report_doctor": cfg.get("report_doctor", "张医生"),
                 "review_doctor": cfg.get("review_doctor", "李主任"),
+                "config_history": config_history,
                 "today": today_str
             })
             return
 
         if path == "/api/config":
-            self.send_json({"success": True, "config": cfg})
+            cfg, config_history = load_config_and_history()
+            self.send_json({"success": True, "config": cfg, "history": config_history})
             return
 
         # Serve local image file for WebUI thumbnail and preview
@@ -1224,8 +1261,16 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
                 # All related paths for patient (Requirement 3)
                 if len(parts) == 4 and parts[3] == "paths":
                     ihc = get_ihc_report(db_path, pathology_no)
-                    paths_list = locate_patient_all_paths(work_dir, patient, ihc_data=ihc)
-                    self.send_json({"success": True, "paths": paths_list, "patient": _attach_sync_flags(work_dir, db_path, patient, ihc_data=ihc)})
+                    sync_res = inspect_patient_doc_sync(work_dir, patient, ihc_data=ihc)
+                    paths_list = attach_sync_status_to_paths(
+                        locate_patient_all_paths(work_dir, patient, ihc_data=ihc),
+                        sync_res,
+                    )
+                    self.send_json({
+                        "success": True,
+                        "paths": paths_list,
+                        "patient": _attach_sync_flags(work_dir, db_path, patient, ihc_data=ihc),
+                    })
                     return
 
                 # Details
@@ -1258,17 +1303,20 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
                 "report_doctor": report_doc,
                 "review_doctor": review_doc
             })
+            history = record_config_history(new_cfg, prev_cfg=cfg)
 
             self.send_json({
                 "success": True,
                 "message": "系统初始化完成！工作目录与数据库已就绪。",
                 "config": new_cfg,
+                "history": history,
                 "structure": struct_result
             })
             return
 
         # 2. Update Configuration
         if path == "/api/config":
+            prev_cfg = load_config()
             updates = {}
             if "report_doctor" in body:
                 updates["report_doctor"] = body["report_doctor"].strip()
@@ -1281,7 +1329,8 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
                 updates["work_dir"] = new_work_dir
 
             saved = update_config(updates)
-            self.send_json({"success": True, "config": saved})
+            history = record_config_history(saved, prev_cfg=prev_cfg)
+            self.send_json({"success": True, "config": saved, "history": history})
             return
 
         # 3. Create Patient
@@ -3042,13 +3091,34 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
             })
             return
 
-        # 20. Exit System
+        # 20. Export Detailed Debug Log
+        if path == "/api/system/export_log":
+            log_path, filename, byte_len = write_log_file(reason="manual", trigger_source="POST /api/system/export_log")
+            self.send_json({
+                "success": True,
+                "log_path": log_path,
+                "log_dir": os.path.dirname(log_path),
+                "filename": filename,
+                "size": byte_len,
+                "message": f"后台调试日志已生成：{log_path}"
+            })
+            return
+
+        # 21. Exit System
         if path == "/api/system/exit":
             self.send_json({"success": True, "message": "系统正在安全退出..."})
+            server_ref = getattr(self, "server", None)
             def _delayed_exit():
                 import time
-                time.sleep(0.5)
+                time.sleep(0.35)
                 remove_runtime_info(expected_pid=os.getpid())
+                try:
+                    if server_ref is not None:
+                        threading.Thread(target=server_ref.shutdown, daemon=True).start()
+                        time.sleep(0.25)
+                        server_ref.server_close()
+                except Exception:
+                    pass
                 os._exit(0)
             threading.Thread(target=_delayed_exit, daemon=True).start()
             return

@@ -5,6 +5,7 @@ Main Application Entry Point
 """
 import os
 import sys
+import traceback
 import webbrowser
 import threading
 import time
@@ -14,6 +15,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
+from app.app_logger import install_runtime_logging, record_exception, write_log_file
 from app.config import load_config
 from app.instance_lock import (
     acquire_instance_mutex,
@@ -36,6 +38,8 @@ def _open_browser_url(url):
 
 
 def main():
+    install_runtime_logging()
+
     print("=" * 60)
     print("      皮肤病理报告系统 (Dermatology Pathology System)")
     print("=" * 60)
@@ -93,7 +97,13 @@ def main():
                 print(f"[System] 端口 {p} 无法绑定 ({e})，正在尝试备用端口 {p+1}...")
 
         if not httpd:
-            print(f"[System] 错误：无法在端口 {port}~{port+9} 范围内启动服务，请检查网络权限。")
+            err_msg = f"无法在端口 {port}~{port+9} 范围内启动服务，请检查网络权限。"
+            print(f"[System] 错误：{err_msg}")
+            record_exception(RuntimeError(err_msg), tb_str="", source="main.startup", context="端口绑定失败")
+            try:
+                write_log_file(reason="crash", trigger_source="main.port_bind_failed")
+            except Exception:
+                pass
             return
 
         write_runtime_info(actual_port, pid=os.getpid())
@@ -115,6 +125,22 @@ def main():
             print("\n[System] 系统已安全关闭。")
         except Exception as e:
             print(f"\n[System] 服务运行异常: {e}")
+            tb_str = traceback.format_exc()
+            record_exception(e, tb_str=tb_str, source="main.serve_forever", context="HTTP 服务异常中断")
+            try:
+                log_path, _, _ = write_log_file(reason="crash", extra_tb=tb_str, trigger_source="main.serve_forever")
+                print(f"[System] 已保存异常调试日志: {log_path}")
+            except Exception:
+                pass
+    except Exception as e:
+        print(f"\n[System] 系统启动或运行异常中断: {e}")
+        tb_str = traceback.format_exc()
+        record_exception(e, tb_str=tb_str, source="main", context="主进程未捕获异常")
+        try:
+            log_path, _, _ = write_log_file(reason="crash", extra_tb=tb_str, trigger_source="main")
+            print(f"[System] 已保存异常调试日志: {log_path}")
+        except Exception:
+            pass
     finally:
         if httpd is not None:
             try:

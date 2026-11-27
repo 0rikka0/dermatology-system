@@ -432,6 +432,23 @@ textarea.form-control {
   margin-top: 20px;
 }
 
+.setting-history-select {
+  margin-top: 6px;
+  height: 34px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  background-color: #f8fafc;
+}
+
+.settings-form-actions {
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.settings-exit-btn {
+  margin-left: auto;
+}
+
 /* Today's Patients List (Right Column) */
 .patient-list-container {
   overflow-y: auto;
@@ -1631,6 +1648,32 @@ textarea.form-control {
   color: #b91c1c;
 }
 
+.path-badge-external-mod {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 4px;
+  background: #fef3c7;
+  color: #b45309;
+  border: 1px solid #f59e0b;
+}
+
+.path-item-card.path-item-external-mod {
+  background: #fef9c3;
+  border: 1.5px solid #f59e0b;
+}
+
+.path-item-card.path-item-external-mod:hover {
+  background: #fef08a;
+  border-color: #d97706;
+}
+
+.path-ext-file-note {
+  font-size: 11px;
+  color: #92400e;
+  font-weight: 600;
+}
+
 .path-item-val {
   font-family: monospace;
   font-size: 12px;
@@ -1658,6 +1701,17 @@ textarea.form-control {
   font-size: 11px;
   height: 24px;
   white-space: nowrap;
+}
+
+.btn-tbl-paths-ext {
+  background: #fef3c7 !important;
+  border-color: #f59e0b !important;
+  color: #b45309 !important;
+  font-weight: 700 !important;
+}
+
+.btn-tbl-paths-ext:hover {
+  background: #fde68a !important;
 }
 
 /* Output Workspace Styles (3.1) */

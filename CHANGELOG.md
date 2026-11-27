@@ -1,6 +1,22 @@
 # 更新日志 (CHANGELOG)
 
-> **版本制定规则**：自项目首次上传至 GitHub 的 `v1.0` 版本起，**大型功能或架构更新版本号 `+1.0`，小型修复或规范调整版本号 `+0.1`**，当前最新版本为 **`v7.1`**。
+> **版本制定规则**：自项目首次上传至 GitHub 的 `v1.0` 版本起，**大型功能或架构更新版本号 `+1.0`，小型修复或规范调整版本号 `+0.1`**，当前最新版本为 **`v7.2`**。
+
+---
+
+## v7.2（2026-11-27）— 小型更新 (+0.1)
+**病历综合查询外改目录黄色精准定位与刷新同步、系统设置既往输入记忆、零落盘内存日志按需/崩溃导出及彻底退出**
+
+- **病历综合查询模块（`#tab-search`）升级**：
+  - **顶部新增【🔄 刷新列表】与全链路防缓存**：在查询条件卡片右上角新增 `#btn-refresh-search`（前端请求启用 `cache: "no-store"`，后端 `send_json()` 统一返回 `Cache-Control: no-cache, no-store, must-revalidate` 与 `Pragma: no-cache`），点击后从 SQLite 重新拉取最新患者列表与状态，并重检磁盘外部 Word 修改，弹窗提示总条数与外改检出数量；
+  - **“Word已外改”目录按钮高亮与具体目录黄色精准定位**：当患者存在普通或免疫组化外部 Word 修改时，表格“📂 目录”按钮附加 `.btn-tbl-paths-ext` 琥珀色高亮与悬停提示；在 `app/path_manager.py` 建立覆盖全部 8 类文档角色的 `ROLE_TO_PATH_KEY` 与 `attach_sync_status_to_paths()`，`GET /api/patients/<no>/paths` 实时计算并标注目录级外改标志与文件名，打开目录弹窗后以黄色高亮卡片（`.path-item-external-mod`）及 `⚠️ 已外部修改` 标签精确标识发生外改的目录，同时调用 `syncSearchRowExternalState()` 反向同步列表行外改徽标；
+  - **操作按钮命名优化**：表格操作列“🏷️ 状态”按钮文本调整为 **“🏷️ 修改状态”**，语义更明确。
+- **系统设置模块（`#tab-settings`）与运行日志架构增强**：
+  - **既往输入配置记忆（`config_old.json`）**：在 `app/config.py` 新增 `config_old.json` 持久化与 `load_config_history` / `record_config_history`（按 MRU 去重留存最近 50 项工作目录、报告医生与审核医生，Windows 路径大小写归一化；仅在初始化与保存设置时记录，只读加载不写盘），在系统设置对应输入框下方新增历史下拉选择框（`#setting-work-dir-history` / `#setting-report-doc-history` / `#setting-review-doc-history`），支持一键回填并双向联动选中状态；
+  - **正常启停零落盘的内存日志与按需/崩溃导出（`app/app_logger.py`）**：新增 `app/app_logger.py`，采用纯内存环形缓冲（`deque(maxlen=3000)` 运行输出 + `deque(maxlen=200)` 异常堆栈）及 `_TeedStream`（兼顾 `pythonw.exe` 无控制台空流保护）和异常钩子（`sys.excepthook`、`threading.excepthook`、`ThreadedHTTPServer.handle_error`）；**正常启动、日常使用与正常退出绝不在磁盘创建 `log/` 目录与文件**，仅当出现未捕获异常崩溃（`derm_crash_*.log`）或在系统设置点击 **“📋 打印日志”**（`POST /api/system/export_log` ➔ `derm_debug_*.log`）时才输出包含配置、历史配置、工作目录及 SQLite 只读统计与全量运行日志的诊断文件；同步升级 `.gitignore` 与 `scripts/build_standalone_package.py` 排除并清理 `config_old.json` 与 `log/`；
+  - **红色【🛑 彻底退出程序】按钮**：在系统设置底部右侧新增 `#btn-setting-exit`，点击先通过原生 `confirm()` 提醒确认已保存全部工作内容，确认后调用 `POST /api/system/exit`（清理当前 PID 的 `.server_runtime.json`、优雅关闭 HTTP 套接字后退出主进程），前端切换至安全退出提示页。
+- **文档与操作手册升级**：
+  - 同步更新 `README.md`、`CHANGELOG.md`、架构全景手册、23 大冲突梳理说明、`快速入门操作手册.pdf` 及源码脱敏审计日志至 `v7.2`。
 
 ---
 
