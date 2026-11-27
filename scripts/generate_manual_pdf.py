@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-皮肤病理报告系统 - 快速入门操作手册 PDF 生成脚本 (v7.0 标准 SOP 版)
+皮肤病理报告系统 - 快速入门操作手册 PDF 生成脚本 (v7.1 标准 SOP 版)
 定位：纯临床实操标准作业程序 (SOP)，聚焦“需要做什么、怎么做、不能做什么”，
       语言通俗简练，配系统流程图与脱敏 WebUI 实景标注截图。
 """
@@ -288,7 +288,7 @@ def _page_footer(canvas, doc):
     canvas.saveState()
     canvas.setFont("YaHei", 8)
     canvas.setFillColor(GRAY_TEXT)
-    canvas.drawString(18 * mm, 10 * mm, "皮肤病理报告系统 v7.0｜标准操作手册 (SOP)")
+    canvas.drawString(18 * mm, 10 * mm, "皮肤病理报告系统 v7.1｜标准操作手册 (SOP)")
     canvas.drawRightString(A4[0] - 18 * mm, 10 * mm, f"第 {doc.page} 页")
     canvas.restoreState()
 
@@ -308,7 +308,7 @@ def build_manual_pdf(pdf_path, screenshots_dir=None):
         rightMargin=18 * mm,
         topMargin=14 * mm,
         bottomMargin=16 * mm,
-        title="皮肤病理报告系统 快速入门操作手册 (SOP v7.0)",
+        title="皮肤病理报告系统 快速入门操作手册 (SOP v7.1)",
     )
     st = _styles()
     story = []
@@ -317,7 +317,7 @@ def build_manual_pdf(pdf_path, screenshots_dir=None):
     banner = Table(
         [
             [Paragraph("皮肤病理报告系统 · 快速入门操作手册", st["title"])],
-            [Paragraph("版本：v7.0 标准操作指南 (SOP)｜极简上手·一看就会·直接照做", st["subtitle"])],
+            [Paragraph("版本：v7.1 标准操作指南 (SOP)｜极简上手·一看就会·直接照做", st["subtitle"])],
         ],
         colWidths=[174 * mm],
     )
@@ -379,6 +379,26 @@ def build_manual_pdf(pdf_path, screenshots_dir=None):
     ]))
     story.append(prefix_tbl)
 
+    story.append(Spacer(1, 3.5 * mm))
+    find_alert = Table(
+        [[Paragraph(
+            "<b>⚠ 重要提示｜在各模块患者列表找不到想找的患者怎么办？</b><br/>"
+            "<b>1. 首先排查【筛选选项】是否正确：</b>「报告审核」默认只显示<b>待审核与待重切</b>，「免疫组化」默认只显示<b>未创建免疫组化报告</b>，「报告输出」默认隐藏<b>需重新归档</b>；找不到已保存/已归档/已创建患者时请先切换筛选下拉框。<br/>"
+            "<b>2. 其次排查【日期选择】：</b>「患者信息录入」「报告制作」「报告输出」默认只显示<b>今日</b>，查往日病例请点击【全部】或调整报告/送检日期。",
+            ParagraphStyle("FindAlert", fontName="YaHei", fontSize=8.8, leading=13.5, textColor=RED, wordWrap="CJK"),
+        )]],
+        colWidths=[174 * mm],
+    )
+    find_alert.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), LIGHT_RED),
+        ("BOX", (0, 0), (-1, -1), 1.1, RED),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+        ("LEFTPADDING", (0, 0), (-1, -1), 9),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 9),
+    ]))
+    story.append(find_alert)
+
     # -------- 第 2 页：SOP-02 患者录入 + 实景截图 1 --------
     story.append(PageBreak())
     story.append(_sop_card(
@@ -428,9 +448,9 @@ def build_manual_pdf(pdf_path, screenshots_dir=None):
         st,
         "SOP-04",
         "报告审核筛选、重切补图与审后自动归档",
-        need_do="筛选处理待审核/待重切病例（默认展示待审核患者），放好重切图并审核放行，按需立即自动归档或暂存重归档。",
+        need_do="筛选处理待审核/待重切病例（默认展示待审核与待重切），放好重切图并审核放行，按需立即自动归档或暂存重归档。",
         how_to=(
-            "<b>① 筛选与放重切图：</b>进入「报告审核」默认显示「<b>待审核患者</b>」（报告/送检日期默认全部），可切换「待重切 / 已审核未归档 / 已审核已归档」；放入重切图后点【<b>重新读取照片</b>】。<br/>"
+            "<b>① 筛选与放重切图：</b>进入「报告审核」默认显示「<b>待审核与待重切</b>」（报告/送检日期默认全部），可切换「待审核患者 / 待重切患者 / 已审核未归档 / 已审核已归档 / 全部」；放入重切图后点【<b>重新读取照片</b>】。<br/>"
             "<b>② 改稿同步：</b>修改医生/日期/诊断后点【<b>保存修改并同步草稿</b>】（不直改已归档正式库，自动维护双草稿一致）。<br/>"
             "<b>③ 边存边打：</b>需要打纸质第 1 页核对单请医生/主任（如李主任）签核时，点【<b>一键打印第一页</b>】。<br/>"
             "<b>④ 审核自动归档：</b>点绿色【<b>完成审核</b>】会同步清除待审核/待重切并弹窗询问：点<b>确定（是）</b>立即自动归档，点<b>取消（否）</b>标为需重新归档。"
@@ -441,19 +461,19 @@ def build_manual_pdf(pdf_path, screenshots_dir=None):
             "• <b>不要</b>在外部 Word 未保存关闭时点击网页归档移动文件，外改润色后先关闭 Word 再回网页保存/归档。"
         ),
     ))
-    _add_screenshot(story, st, screenshots_dir, "shot3_review.png", "附图 3：报告审核工作区（①待审/重切/已审筛选与拍照路径 → ②保存同步草稿 → ③打印首页 → ④完成审核自动归档）", max_h_mm=124)
+    _add_screenshot(story, st, screenshots_dir, "shot3_review.png", "附图 3：报告审核工作区（①待审与重切/已审筛选与拍照路径 → ②保存同步草稿 → ③打印首页 → ④完成审核自动归档）", max_h_mm=124)
 
     # -------- 第 5 页：SOP-05 独立免疫组化 + 实景截图 4 --------
     story.append(PageBreak())
     story.append(_sop_card(
         st,
         "SOP-05",
-        "同一患者加做「免疫组化」独立第二份报告",
-        need_do="在保留已归档常规病理报告原件不变的前提下，为加做免疫组化的患者独立生成第二份「*_免疫组化报告」。",
+        "免疫组化状态筛选与第二份独立报告制作",
+        need_do="按创建/保存/归档筛选免疫组化患者（默认显示未创建免疫组化报告），在不改动常规原件前提下生成「*_免疫组化报告」。",
         how_to=(
-            "<b>① 建组化副本：</b>切到「免疫组化」页签，搜索选中原报告已归档的患者，点【<b>创建/重建组化报告</b>】复制出独立工作副本。<br/>"
+            "<b>① 筛选与建副本：</b>切到「免疫组化」页签（默认只显示<b>未创建免疫组化报告</b>，若找已建/已存/已归档请切换左上筛选框），选中原报告已归档患者点【<b>创建/重建组化报告</b>】。<br/>"
             "<b>② 放染色照片：</b>点【<b>打开/复制照片路径</b>】放入免疫组化显微图，可同时点【<b>临床照片查询</b>】对照。<br/>"
-            "<b>③ 独立存与归档：</b>录入染色结果后先点【<b>保存</b>】，预览无误再点【<b>归档</b>】，输出独立「*_免疫组化报告」文件。<br/>"
+            "<b>③ 独立存与归档：</b>录入染色结果后先点【<b>保存</b>】（状态转为已保存未归档），预览无误再点【<b>归档</b>】，输出独立「*_免疫组化报告」。<br/>"
             "<b>④ 误标作废：</b>如不再加做或建错，点红色【<b>删除免疫组化报告</b>】安全清理，绝不损伤原常规报告。"
         ),
         do_not=(
@@ -462,7 +482,7 @@ def build_manual_pdf(pdf_path, screenshots_dir=None):
             "• <b>不要</b>混淆删除按钮：此处的删除仅清组化第二份报告，不会删除常规原报告。"
         ),
     ))
-    _add_screenshot(story, st, screenshots_dir, "shot4_ihc.png", "附图 4：独立免疫组化工作区（①建工作副本 → ②放染色照片 → ③保存并归档 → ④安全删除不伤原件）", max_h_mm=124)
+    _add_screenshot(story, st, screenshots_dir, "shot4_ihc.png", "附图 4：独立免疫组化工作区（左上默认筛未创建 + ①建工作副本 → ②放染色照片 → ③保存并归档 → ④安全删除）", max_h_mm=124)
 
     # -------- 第 6 页：SOP-06 报告输出、签名单与综合查询 + 实景截图 5 --------
     story.append(PageBreak())
@@ -497,6 +517,11 @@ def build_manual_pdf(pdf_path, screenshots_dir=None):
             Paragraph("<b>遇到什么情况</b>", ParagraphStyle("FH", fontName="YaHeiBold", fontSize=9.5, textColor=colors.white)),
             Paragraph("<b>原因说明（极简版）</b>", ParagraphStyle("FH", fontName="YaHeiBold", fontSize=9.5, textColor=colors.white)),
             Paragraph("<b>立刻怎么做</b>", ParagraphStyle("FH", fontName="YaHeiBold", fontSize=9.5, textColor=colors.white)),
+        ],
+        [
+            "在某模块左侧患者列表里找不到想找的患者",
+            "该模块默认带有状态筛选或只看今日，把目标患者过滤掉了",
+            "<b>1. 先排查筛选选项</b>（审核默认仅看待审核与待重切、组化默认仅看未创建）；<b>2. 再排查日期选择</b>（制作/输出默认今日，可点【全部】）",
         ],
         [
             "关掉浏览器后想再进系统，双击图标没反应或怕多开",

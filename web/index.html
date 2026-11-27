@@ -576,9 +576,9 @@
               <div style="display: flex; gap: 6px; align-items: center; margin-bottom: 6px;">
                 <label style="font-size: 12px; color: var(--text-muted); width: 54px; flex-shrink: 0;">患者筛选</label>
                 <select id="review-filter-status" class="form-control" style="font-size: 12.5px; padding: 4px 8px;">
-                  <option value="pending" selected>待审核患者</option>
+                  <option value="pending">待审核患者</option>
                   <option value="recut">待重切患者</option>
-                  <option value="pending_all">待审核与待重切</option>
+                  <option value="pending_all" selected>待审核与待重切</option>
                   <option value="approved_unarchived">已审核未归档患者</option>
                   <option value="approved_archived">已审核已归档患者</option>
                   <option value="all">全部审核相关患者</option>
@@ -765,6 +765,16 @@
 
           <div class="card-body" style="padding: 12px; display: flex; flex-direction: column; gap: 10px;">
             <div class="making-filter-box">
+              <div style="display: flex; gap: 6px; align-items: center; margin-bottom: 6px;">
+                <label style="font-size: 12px; color: var(--text-muted); width: 54px; flex-shrink: 0;">患者筛选</label>
+                <select id="ihc-filter-status" class="form-control" style="font-size: 12.5px; padding: 4px 8px;">
+                  <option value="not_created" selected>未创建免疫组化报告</option>
+                  <option value="created_unsaved">已创建未保存</option>
+                  <option value="saved_unarchived">已保存未归档</option>
+                  <option value="archived">已归档</option>
+                  <option value="all">所有免疫组化相关患者</option>
+                </select>
+              </div>
               <div style="display: flex; gap: 6px; align-items: center; margin-bottom: 6px;">
                 <label style="font-size: 12px; color: var(--text-muted); width: 54px; flex-shrink: 0;">报告日期</label>
                 <input type="date" id="ihc-filter-report-date" class="form-control" style="font-size: 13px; padding: 4px 8px;">
@@ -1741,6 +1751,6 @@
   <div class="toast-container" id="toast-container"></div>
 
   <!-- Main JavaScript Logic -->
-  <script src="js/app.js?v=2.12"></script>
+  <script src="js/app.js?v=2.13"></script>
 </body>
 </html>

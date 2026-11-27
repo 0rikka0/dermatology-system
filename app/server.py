@@ -1013,11 +1013,13 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
             if not cfg.get("initialized"):
                 self.send_json({"success": True, "patients": []})
                 return
+            status_filter = query.get("status_filter", [None])[0]
             rep_date = query.get("report_date", [None])[0]
             sub_date = query.get("submission_date", [None])[0]
             kw = query.get("keyword", [None])[0]
             patients = get_patients_for_ihc(
-                db_path, report_date=rep_date, submission_date=sub_date, keyword=kw
+                db_path, report_date=rep_date, submission_date=sub_date, keyword=kw,
+                status_filter=status_filter
             )
             patients = _attach_sync_flags_list(work_dir, db_path, patients)
             self.send_json({"success": True, "patients": patients, "count": len(patients)})
@@ -2896,6 +2898,7 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
                     chosen_path = desired_ihc_arch
                 ihc_updates["archive_file"] = chosen_path
                 ihc_updates["archived"] = 1
+                ihc_updates["ihc_saved"] = 1
                 roles_to_refresh_ihc = ["ihc_archive"]
 
             elif chosen_role.startswith("draft_"):
@@ -2943,6 +2946,7 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
                 # IHC Tier 2: common info -> patients (+ entry/Tier 2 regular drafts if common info changed), IHC fields -> ihc_reports
                 if was_ihc_archived:
                     ihc_updates["archived"] = 2
+                ihc_updates["ihc_saved"] = 1
                 if common_changed and was_patient_archived:
                     patient_updates["archived"] = 2
 

@@ -68,6 +68,7 @@ CREATE_IHC_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS ihc_reports (
     pathology_no TEXT PRIMARY KEY,
     ihc_created INTEGER DEFAULT 0,
+    ihc_saved INTEGER DEFAULT 0,
     ihc_dir TEXT DEFAULT '',
     ihc_doc_path TEXT DEFAULT '',
     ihc_photo_dir TEXT DEFAULT '',
@@ -239,12 +240,21 @@ def init_db(db_path):
         cursor.execute("PRAGMA table_info(ihc_reports)")
         ihc_cols = {row["name"] for row in cursor.fetchall()}
         for col_name, col_type in [
+            ("ihc_saved", "INTEGER DEFAULT 0"),
             ("doc_sync_meta", "TEXT DEFAULT '{}'"),
             ("ihc_created_date", "TEXT DEFAULT ''"),
             ("ihc_created_date_raw", "TEXT DEFAULT ''")
         ]:
             if col_name not in ihc_cols:
                 cursor.execute(f"ALTER TABLE ihc_reports ADD COLUMN {col_name} {col_type}")
+                if col_name == "ihc_saved":
+                    # Backfill previously saved/archived/revoked IHC records cleanly on legacy upgrade
+                    cursor.execute("""
+                        UPDATE ihc_reports
+                        SET ihc_saved = 1
+                        WHERE archived IN (1, 2)
+                           OR (ihc_created = 1 AND COALESCE(updated_at, '') != '' AND updated_at != created_at)
+                    """)
 
         conn.commit()
         cursor.executescript(CREATE_INDEX_SQL)
@@ -1050,6 +1060,14 @@ def upsert_ihc_report(db_path, pathology_no, data, mode="create"):
         arch_file = str(data.get("archive_file", "")).strip()
 
     ihc_created = int(data.get("ihc_created", existing.get("ihc_created", 1) if existing else 1))
+    if "ihc_saved" in data and data.get("ihc_saved") is not None:
+        ihc_saved = int(data.get("ihc_saved"))
+    elif mode == "save":
+        ihc_saved = 1
+    elif mode == "create":
+        ihc_saved = 0
+    else:
+        ihc_saved = int(existing.get("ihc_saved", 0) if existing else 0)
     ihc_dir = str(data.get("ihc_dir", existing.get("ihc_dir", "") if existing else "")).strip()
     ihc_doc_path = str(data.get("ihc_doc_path", existing.get("ihc_doc_path", "") if existing else "")).strip()
     ihc_photo_dir = str(data.get("ihc_photo_dir", existing.get("ihc_photo_dir", "") if existing else "")).strip()
@@ -1076,15 +1094,16 @@ def upsert_ihc_report(db_path, pathology_no, data, mode="create"):
         cursor = conn.cursor()
         cursor.execute("""
             INSERT INTO ihc_reports (
-                pathology_no, ihc_created, ihc_dir, ihc_doc_path, ihc_photo_dir,
+                pathology_no, ihc_created, ihc_saved, ihc_dir, ihc_doc_path, ihc_photo_dir,
                 source_archive_path, source_archive_filename,
                 report_doctor, review_doctor, report_date, report_date_raw,
                 ihc_created_date, ihc_created_date_raw,
                 microscopic_desc, pathology_diag, selected_images, image_count, biopsy_sites,
                 archived, archive_file, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(pathology_no) DO UPDATE SET
                 ihc_created = excluded.ihc_created,
+                ihc_saved = excluded.ihc_saved,
                 ihc_dir = excluded.ihc_dir,
                 ihc_doc_path = excluded.ihc_doc_path,
                 ihc_photo_dir = excluded.ihc_photo_dir,
@@ -1105,7 +1124,7 @@ def upsert_ihc_report(db_path, pathology_no, data, mode="create"):
                 archive_file = excluded.archive_file,
                 updated_at = excluded.updated_at
         """, (
-            p_no, ihc_created, ihc_dir, ihc_doc_path, ihc_photo_dir,
+            p_no, ihc_created, ihc_saved, ihc_dir, ihc_doc_path, ihc_photo_dir,
             src_arch_path, src_arch_name,
             rep_doc, rev_doc, rep_date, rep_date_raw,
             ihc_created_cn, ihc_created_raw,
@@ -1128,6 +1147,7 @@ def mark_ihc_archived(db_path, pathology_no, archive_file):
         cursor.execute("""
             UPDATE ihc_reports SET
                 archived = 1,
+                ihc_saved = 1,
                 archive_file = ?,
                 updated_at = ?
             WHERE pathology_no = ?
@@ -1145,6 +1165,7 @@ def revoke_ihc_archive_db(db_path, pathology_no):
         cursor.execute("""
             UPDATE ihc_reports SET
                 archived = 0,
+                ihc_saved = 1,
                 archive_file = '',
                 updated_at = ?
             WHERE pathology_no = ?
@@ -1223,7 +1244,7 @@ def update_ihc_fields_from_external(db_path, pathology_no, updates):
     if not existing:
         return None
     allowed = {
-        "ihc_dir", "ihc_doc_path", "ihc_photo_dir", "source_archive_path",
+        "ihc_saved", "ihc_dir", "ihc_doc_path", "ihc_photo_dir", "source_archive_path",
         "source_archive_filename", "report_doctor", "review_doctor",
         "report_date", "report_date_raw", "microscopic_desc", "pathology_diag",
         "selected_images", "image_count", "biopsy_sites", "archived",
@@ -1338,6 +1359,7 @@ def _extract_joined_ihc_dict(row_dict):
     """Pop ihc_* aliased columns from joined query row into a nested ihc_report dict."""
     ihc_keys = {
         "ihc_created": "ihc_created",
+        "ihc_saved": "ihc_saved",
         "ihc_dir": "ihc_dir",
         "ihc_doc_path": "ihc_doc_path",
         "ihc_photo_dir": "ihc_photo_dir",
@@ -1364,6 +1386,7 @@ def _extract_joined_ihc_dict(row_dict):
             ihc[target] = row_dict.pop(alias)
     ihc["pathology_no"] = row_dict.get("pathology_no", "")
     ihc["ihc_created"] = int(ihc.get("ihc_created") or 0)
+    ihc["ihc_saved"] = int(ihc.get("ihc_saved") or 0)
     ihc["archived"] = int(ihc.get("archived") or 0)
     ihc["image_count"] = int(ihc.get("image_count") or row_dict.get("image_count") or 1)
     for json_field in ("selected_images", "biopsy_sites", "doc_sync_meta"):
@@ -1379,13 +1402,31 @@ def _extract_joined_ihc_dict(row_dict):
     return row_dict
 
 
-def get_patients_for_ihc(db_path, report_date=None, submission_date=None, keyword=None):
+def get_patients_for_ihc(db_path, report_date=None, submission_date=None, keyword=None, status_filter=None):
     """
     Retrieve patients tagged with 免疫组化 (or having created IHC reports) for the IHC workspace.
+    Supports status_filter:
+      - 'not_created': 未创建免疫组化报告
+      - 'created_unsaved': 已创建未保存
+      - 'saved_unarchived': 已保存未归档 (包含 archived=2 组化需重归)
+      - 'archived': 已归档
+      - 'all' / None: 所有免疫组化相关患者
     """
     conditions = [
         "(p.is_needs_ihc = 1 OR p.review_status LIKE '%免疫组化%' OR COALESCE(ihc.ihc_created, 0) = 1)"
     ]
+    sf = str(status_filter or "").strip().lower()
+    if sf == "not_created":
+        conditions.append("COALESCE(ihc.ihc_created, 0) = 0")
+    elif sf == "created_unsaved":
+        conditions.append("(COALESCE(ihc.ihc_created, 0) = 1 AND COALESCE(ihc.archived, 0) = 0 AND COALESCE(ihc.ihc_saved, 0) = 0)")
+    elif sf == "saved_unarchived":
+        conditions.append(
+            "(COALESCE(ihc.ihc_created, 0) = 1 AND "
+            "(COALESCE(ihc.archived, 0) = 2 OR (COALESCE(ihc.archived, 0) = 0 AND COALESCE(ihc.ihc_saved, 0) = 1)))"
+        )
+    elif sf == "archived":
+        conditions.append("(COALESCE(ihc.ihc_created, 0) = 1 AND COALESCE(ihc.archived, 0) = 1)")
     values = []
 
     ihc_rep_expr = "COALESCE(NULLIF(ihc.report_date_raw, ''), NULLIF(p.report_date_raw, ''), substr(p.created_at, 1, 10))"
@@ -1405,6 +1446,7 @@ def get_patients_for_ihc(db_path, report_date=None, submission_date=None, keywor
     sql = """
         SELECT p.*,
                ihc.ihc_created AS ihc_created,
+               ihc.ihc_saved AS ihc_saved,
                ihc.ihc_dir AS ihc_dir,
                ihc.ihc_doc_path AS ihc_doc_path,
                ihc.ihc_photo_dir AS ihc_photo_dir,
@@ -1648,6 +1690,7 @@ def get_output_ihc_patients(db_path, prefix=None, today_only=False, today_str=No
     sql = """
         SELECT p.*,
                ihc.ihc_created AS ihc_created,
+               ihc.ihc_saved AS ihc_saved,
                ihc.ihc_dir AS ihc_dir,
                ihc.ihc_doc_path AS ihc_doc_path,
                ihc.ihc_photo_dir AS ihc_photo_dir,

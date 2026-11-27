@@ -2697,7 +2697,7 @@ function startApp() {
   // Load review patients
   async function loadReviewPatients(reloadSelectedPhotos = false) {
     try {
-      const statusFilter = reviewFilterStatus ? reviewFilterStatus.value : "pending";
+      const statusFilter = reviewFilterStatus ? reviewFilterStatus.value : "pending_all";
       const params = new URLSearchParams();
       params.set("status_filter", statusFilter);
       params.set("include_approved", (statusFilter === "approved_unarchived" || statusFilter === "approved_archived" || statusFilter === "all") ? "1" : "0");
@@ -3251,6 +3251,7 @@ function startApp() {
 
   const ihcCountBadge = document.getElementById("ihc-count-badge");
   const btnRefreshIhc = document.getElementById("btn-refresh-ihc");
+  const ihcFilterStatus = document.getElementById("ihc-filter-status");
   const ihcFilterReportDate = document.getElementById("ihc-filter-report-date");
   const btnIhcReportToday = document.getElementById("btn-ihc-report-today");
   const btnIhcReportAll = document.getElementById("btn-ihc-report-all");
@@ -3338,7 +3339,9 @@ function startApp() {
 
   async function loadIhcPatients() {
     try {
+      const statusFilter = ihcFilterStatus ? ihcFilterStatus.value : "not_created";
       const params = new URLSearchParams();
+      params.set("status_filter", statusFilter);
       if (ihcFilterReportDate && ihcFilterReportDate.value) {
         params.set("report_date", ihcFilterReportDate.value);
       }
@@ -3375,7 +3378,7 @@ function startApp() {
 
   function renderIhcPatientList() {
     if (!ihcState.patients.length) {
-      ihcPatientList.innerHTML = `<div class="patient-list-empty">暂无标记免疫组化的患者</div>`;
+      ihcPatientList.innerHTML = `<div class="patient-list-empty">暂无符合当前筛选条件的患者</div>`;
       return;
     }
 
@@ -3392,9 +3395,12 @@ function startApp() {
       } else if (ihc.archived === 2) {
         fillClass = "status-fill-rearchive";
         statusBadge = `<span class="badge-status badge-rearchive">组化需重归</span>`;
-      } else if (ihc.ihc_created) {
+      } else if (ihc.ihc_created && ihc.ihc_saved) {
         fillClass = "status-fill-saved";
-        statusBadge = `<span class="badge-status badge-ihc">已创建草稿</span>`;
+        statusBadge = `<span class="badge-status badge-saved">已保存未归档</span>`;
+      } else if (ihc.ihc_created) {
+        fillClass = "status-fill-pending";
+        statusBadge = `<span class="badge-status badge-ihc">已创建未保存</span>`;
       }
 
       let origArchBadge = p.archived === 0
@@ -3511,8 +3517,11 @@ function startApp() {
     } else if (ihc.archived === 2) {
       ihcSaveStatus.textContent = "已保存修改，需重新归档";
       ihcSaveStatus.style.color = "var(--warning)";
+    } else if (ihc.ihc_saved) {
+      ihcSaveStatus.textContent = "免疫组化报告已保存，未归档";
+      ihcSaveStatus.style.color = "var(--success)";
     } else {
-      ihcSaveStatus.textContent = "已创建草稿，就绪";
+      ihcSaveStatus.textContent = "已创建草稿，尚未保存";
       ihcSaveStatus.style.color = "var(--text-muted)";
     }
 
@@ -3969,6 +3978,12 @@ function startApp() {
       });
     }
   });
+
+  if (ihcFilterStatus) {
+    ihcFilterStatus.addEventListener("change", () => {
+      loadIhcPatients();
+    });
+  }
 
   bindSidebarListFilter({
     reportDateEl: ihcFilterReportDate,
