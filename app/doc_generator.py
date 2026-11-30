@@ -14,13 +14,14 @@ Handles:
 import os
 import re
 import math
+import uuid
 import docx
 from docx.shared import Pt
 from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING, WD_TAB_ALIGNMENT
 from docx.enum.table import WD_TABLE_ALIGNMENT
 from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
-from app.path_manager import backup_before_overwrite
+from app.path_manager import backup_before_overwrite, _ensure_writable, atomic_replace_with_retry
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TEMPLATES_DIR = os.path.join(BASE_DIR, "模板")
@@ -555,19 +556,37 @@ def generate_report_file(templates_dir, output_path, data):
     r_pb = p_pb.add_run()
     r_pb.add_break(docx.enum.text.WD_BREAK.PAGE)
 
-    dir_p = os.path.dirname(output_path)
+    dir_p = os.path.dirname(os.path.abspath(output_path))
     if dir_p:
         os.makedirs(dir_p, exist_ok=True)
 
-    if os.path.exists(output_path):
-        backup_before_overwrite(output_path, lock_label="报告文件")
-
+    _ensure_writable(output_path, lock_label="报告文件")
+    tmp_path = os.path.join(dir_p, f".__derm_tmp_{uuid.uuid4().hex[:10]}.tmp")
     try:
-        doc.save(output_path)
+        doc.save(tmp_path)
+        if not os.path.isfile(tmp_path) or os.path.getsize(tmp_path) <= 0:
+            raise OSError(f"生成报告临时文件为空: {os.path.basename(output_path)}")
+        if os.path.exists(output_path):
+            backup_before_overwrite(output_path, lock_label="报告文件")
+        atomic_replace_with_retry(tmp_path, output_path)
     except (PermissionError, IOError) as pe:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+        if isinstance(pe, PermissionError) and ("占用" in str(pe) or "正被" in str(pe)):
+            raise
         raise PermissionError(
             f"保存报告文件失败（文件可能被 Word/WPS 打开占用或权限不足）: {os.path.basename(output_path)}"
         ) from pe
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+        raise
     return output_path
 
 def update_report_file(templates_dir, doc_path, data):
@@ -823,11 +842,31 @@ def update_docx_preserving_styles(
             rep_date = datetime.date.today().strftime("%Y年%m月%d日")
         _format_signature_paragraph(doc, p_sig._p, table0, rep_doc, rev_doc, rep_date)
 
-    backup_before_overwrite(doc_path, lock_label="报告文件")
+    _ensure_writable(doc_path, lock_label="报告文件")
+    dir_p = os.path.dirname(os.path.abspath(doc_path))
+    tmp_path = os.path.join(dir_p, f".__derm_tmp_{uuid.uuid4().hex[:10]}.tmp")
     try:
-        doc.save(doc_path)
+        doc.save(tmp_path)
+        if not os.path.isfile(tmp_path) or os.path.getsize(tmp_path) <= 0:
+            raise OSError(f"保存报告临时文件为空: {os.path.basename(doc_path)}")
+        backup_before_overwrite(doc_path, lock_label="报告文件")
+        atomic_replace_with_retry(tmp_path, doc_path)
     except (PermissionError, IOError) as pe:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+        if isinstance(pe, PermissionError) and ("占用" in str(pe) or "正被" in str(pe)):
+            raise
         raise PermissionError(
             f"保存报告文件失败（文件可能被 Word/WPS 打开占用或权限不足）: {os.path.basename(doc_path)}"
         ) from pe
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+        raise
     return doc_path

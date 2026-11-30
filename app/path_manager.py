@@ -451,6 +451,62 @@ def backup_before_overwrite(target_path, allow_permanent=None, lock_label="报�
     return True
 
 
+def atomic_replace_with_retry(src_tmp, dst_path, retries=5):
+    """
+    Atomically replace dst_path with src_tmp, retrying briefly on transient Windows/Win7
+    antivirus or Explorer preview locks right after temp-file close.
+    """
+    import time
+    last_err = None
+    for attempt in range(max(1, int(retries))):
+        try:
+            os.replace(src_tmp, dst_path)
+            return dst_path
+        except PermissionError as pe:
+            last_err = pe
+            if attempt + 1 < retries:
+                time.sleep(0.05 * (attempt + 1))
+    raise last_err
+
+
+def atomic_copy2_with_backup(src_path, dst_path, allow_permanent=None, lock_label="报告文件"):
+    """
+    Safely copy src_path to dst_path preserving metadata (mtime) with minimal missing-file window:
+    1) Verify src_path exists and dst_path is not locked.
+    2) Copy to a same-directory non-.docx temp file (.tmp) and verify byte length matches source.
+    3) Recycle existing dst_path via backup_before_overwrite().
+    4) Atomically swap temp file into dst_path via atomic_replace_with_retry().
+    Cleans up temp file on any failure so old dst_path is never lost mid-copy.
+    """
+    if not src_path or not os.path.isfile(src_path):
+        raise FileNotFoundError(f"源文件不存在: {src_path}")
+    if _paths_same_entry(src_path, dst_path):
+        return dst_path
+
+    dst_parent = os.path.dirname(os.path.abspath(dst_path))
+    if dst_parent:
+        os.makedirs(dst_parent, exist_ok=True)
+    _ensure_writable(dst_path, lock_label=lock_label)
+
+    tmp_path = os.path.join(dst_parent, f".__derm_tmp_{uuid.uuid4().hex[:10]}.tmp")
+    try:
+        src_size = os.path.getsize(src_path)
+        shutil.copy2(src_path, tmp_path)
+        if not os.path.isfile(tmp_path) or os.path.getsize(tmp_path) != src_size:
+            raise OSError(f"复制报告文件校验失败（字节数不一致）: {os.path.basename(dst_path)}")
+        if os.path.exists(dst_path):
+            backup_before_overwrite(dst_path, allow_permanent=allow_permanent, lock_label=lock_label)
+        atomic_replace_with_retry(tmp_path, dst_path)
+        return dst_path
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+        raise
+
+
 def _move_path_safe(src_path, dst_path, is_dir=False, lock_label="报告文件"):
     """
     Move file or directory from src_path to dst_path safely without silent exception swallowing:
@@ -645,12 +701,97 @@ def cleanup_stale_output_reports(work_dir, pathology_no, patient_name="", keep_p
     return removed
 
 
-def _find_special_cat_folder(work_dir, cat_name, pathology_no, patient_name=""):
+def _index_dir_entries(dir_path, dirs_only=False, files_only=False, allow_bracket_prefix=False):
+    """Build a single-pass os.scandir index keyed by leading pathology_no token."""
+    by_key = {}
+    all_names = []
+    if not dir_path or not os.path.isdir(dir_path):
+        return {"root": dir_path, "by_key": by_key, "all": all_names}
+    try:
+        entries = []
+        with os.scandir(dir_path) as it:
+            for de in it:
+                name = de.name
+                if name.startswith("~$") or name.startswith(".__derm_tmp_"):
+                    continue
+                if dirs_only and not de.is_dir():
+                    continue
+                if files_only and not de.is_file():
+                    continue
+                entries.append(name)
+        entries.sort()
+        all_names = entries
+        for name in entries:
+            clean = name[len("[病理报告]"):] if (allow_bracket_prefix and name.startswith("[病理报告]")) else name
+            m = re.match(r"^([^_.]+)", clean)
+            if m:
+                by_key.setdefault(m.group(1), []).append(name)
+    except Exception:
+        pass
+    return {"root": dir_path, "by_key": by_key, "all": all_names}
+
+
+def _lookup_indexed_entries(dir_idx, pathology_nos):
+    """Return candidate entry names from a pre-built directory index for one or more pathology numbers."""
+    if not dir_idx:
+        return []
+    by_key = dir_idx.get("by_key") or {}
+    cands = []
+    seen = set()
+    for pno in (pathology_nos or []):
+        p_clean = sanitize_filename(str(pno or "").strip())
+        if not p_clean:
+            continue
+        if "_" in p_clean or "." in p_clean:
+            return dir_idx.get("all") or []
+        for item in by_key.get(p_clean, ()):
+            if item not in seen:
+                seen.add(item)
+                cands.append(item)
+    return cands
+
+
+def build_work_dir_index(work_dir):
+    """
+    Build a request-scoped snapshot index of key report directories so batch list rendering
+    runs in O(N + M) instead of repeated O(N * M) os.listdir scans.
+    """
+    if not work_dir or not os.path.isdir(work_dir):
+        return {}
+    out_dir = get_output_report_dir(work_dir)
+    arch_dir = get_archive_root_dir(work_dir)
+    legacy_arch_dir = os.path.join(work_dir, "按患者归档")
+    idx = {
+        "out_dir": _index_dir_entries(out_dir, files_only=True),
+        "arch_dir": _index_dir_entries(arch_dir, allow_bracket_prefix=True),
+        "legacy_arch_dir": _index_dir_entries(legacy_arch_dir, allow_bracket_prefix=True),
+        "special": {},
+    }
+    for cat in ("待审核", "重切", "完成审核", "免疫组化"):
+        idx["special"][cat] = _index_dir_entries(os.path.join(work_dir, "特殊患者归档", cat), dirs_only=True)
+    return idx
+
+
+def _find_special_cat_folder(work_dir, cat_name, pathology_no, patient_name="", dir_cache=None):
     """Find an existing subfolder for patient under 工作目录/特殊患者归档/<cat_name>/ using primary-key pathology_no."""
     p_no_clean = sanitize_filename(str(pathology_no or "").strip())
     p_name_clean = sanitize_filename(str(patient_name or "").strip())
     prefix_base = f"{p_no_clean}_{p_name_clean}" if p_name_clean else ""
     cat_root = os.path.join(work_dir, "特殊患者归档", cat_name)
+    if dir_cache and "special" in dir_cache and cat_name in dir_cache["special"]:
+        entries = _lookup_indexed_entries(dir_cache["special"][cat_name], [pathology_no])
+        if prefix_base:
+            for entry in entries:
+                if entry.startswith(f"{prefix_base}_") or entry == prefix_base:
+                    full = os.path.join(cat_root, entry)
+                    if os.path.isdir(full):
+                        return full
+        for entry in entries:
+            if _matches_patient_no(entry, pathology_no, allow_exact=True):
+                full = os.path.join(cat_root, entry)
+                if os.path.isdir(full):
+                    return full
+        return ""
     if os.path.exists(cat_root):
         try:
             entries = sorted(os.listdir(cat_root))
@@ -668,7 +809,7 @@ def _find_special_cat_folder(work_dir, cat_name, pathology_no, patient_name=""):
     return ""
 
 
-def find_patient_review_folder(work_dir, pathology_no, patient_name, review_status="", is_pending=None, is_recut=None):
+def find_patient_review_folder(work_dir, pathology_no, patient_name, review_status="", is_pending=None, is_recut=None, dir_cache=None):
     """
     Resolve the patient's copied special review directory and its 病理照片 subfolder
     under 工作目录/特殊患者归档/(待审核 | 重切 | 完成审核).
@@ -685,7 +826,7 @@ def find_patient_review_folder(work_dir, pathology_no, patient_name, review_stat
         order = ["待审核", "重切", "完成审核"]
 
     for cat in order:
-        fdir = _find_special_cat_folder(work_dir, cat, pathology_no, patient_name)
+        fdir = _find_special_cat_folder(work_dir, cat, pathology_no, patient_name, dir_cache=dir_cache)
         if fdir:
             return {
                 "category": cat,
@@ -776,8 +917,7 @@ def _sync_folder_to_special_category(work_dir, cat_name, patient_data, report_fi
 
     if report_file_path and os.path.exists(report_file_path):
         if not _paths_same_entry(report_file_path, target_doc_path):
-            backup_before_overwrite(target_doc_path)
-            shutil.copy2(report_file_path, target_doc_path)
+            atomic_copy2_with_backup(report_file_path, target_doc_path, lock_label="报告文件")
 
     return target_dir, target_doc_path
 
@@ -865,6 +1005,12 @@ def archive_patient_report(work_dir, patient_data, report_file_path, is_from_rev
             "error": "标记为“待审核”或“重切”的报告禁止在报告制作工作区直接归档！已在保存时自动放入特殊患者待审队列，请移步【报告审核】工作区完成专家审核后再进行归档。"
         }
 
+    if not report_file_path or not os.path.isfile(report_file_path):
+        return {
+            "success": False,
+            "error": "未在【病理报告输出】中找到成品报告文件，已拒绝归档以防误归档空白报告！若曾手工重命名输出文件，请先重新保存或在综合查询中同步。"
+        }
+
     # 1. Main archive in '已归档报告' (Flat docx report file, NO subfolders, NO '[病理报告]' prefix!)
     archive_root = get_archive_root_dir(work_dir)
     target_report_name = f"{sanitize_filename(p_no)}_{sanitize_filename(p_name)}_{sanitize_filename(p_diag)}.docx"
@@ -899,11 +1045,9 @@ def archive_patient_report(work_dir, patient_data, report_file_path, is_from_rev
         _ensure_writable(old_f, lock_label="旧版已归档报告文件")
         safe_delete_path(old_f)
 
-    # Copy final report to 已归档报告/ (recycling any existing file at target first)
-    if report_file_path and os.path.exists(report_file_path):
-        if not _paths_same_entry(report_file_path, target_archive_file):
-            backup_before_overwrite(target_archive_file)
-            shutil.copy2(report_file_path, target_archive_file)
+    # Copy final report to 已归档报告/ atomically (recycling any existing file at target first)
+    if not _paths_same_entry(report_file_path, target_archive_file):
+        atomic_copy2_with_backup(report_file_path, target_archive_file, lock_label="已归档报告文件")
 
     # 2. Special archive handling (only for 待审核 / 重切 / 完成审核, never 免疫组化, NO clinical photos):
     special_paths = []
@@ -957,12 +1101,26 @@ def sync_review_overwrites(work_dir, patient_data, new_report_path):
     overwritten = sync_updated_report_to_special_archives(work_dir, patient_data, new_report_path)
     return {"success": True, "overwritten": overwritten}
 
-def find_patient_ihc_folder(work_dir, pathology_no, patient_name=""):
+def find_patient_ihc_folder(work_dir, pathology_no, patient_name="", dir_cache=None):
     """Finds existing folder under 特殊患者归档/免疫组化/ for this patient (primary-key matched)."""
     p_no_clean = sanitize_filename(str(pathology_no).strip())
     p_name_clean = sanitize_filename(str(patient_name or "").strip())
     prefix = f"{p_no_clean}_{p_name_clean}" if p_name_clean else ""
     ihc_root = os.path.join(work_dir, "特殊患者归档", "免疫组化")
+    if dir_cache and "special" in dir_cache and "免疫组化" in dir_cache["special"]:
+        entries = _lookup_indexed_entries(dir_cache["special"]["免疫组化"], [pathology_no])
+        if prefix:
+            for entry in entries:
+                if entry.startswith(f"{prefix}_") or entry == prefix:
+                    full = os.path.join(ihc_root, entry)
+                    if os.path.isdir(full):
+                        return full
+        for entry in entries:
+            if _matches_patient_no(entry, pathology_no, allow_exact=True):
+                full = os.path.join(ihc_root, entry)
+                if os.path.isdir(full):
+                    return full
+        return ""
     if os.path.exists(ihc_root):
         try:
             entries = sorted(os.listdir(ihc_root))
@@ -980,14 +1138,23 @@ def find_patient_ihc_folder(work_dir, pathology_no, patient_name=""):
     return ""
 
 
-def find_patient_ihc_archive_path(work_dir, pathology_no, patient_name="", extra_archive_path="", extra_old_nos=None):
+def find_patient_ihc_archive_path(work_dir, pathology_no, patient_name="", extra_archive_path="", extra_old_nos=None, dir_cache=None):
     """Finds the patient's archived IHC report (*_免疫组化报告.docx) in 工作目录/已归档报告/."""
     p_no_clean = sanitize_filename(str(pathology_no).strip())
     p_name_clean = sanitize_filename(str(patient_name or "").strip())
     prefix = f"{p_no_clean}_{p_name_clean}" if p_name_clean else ""
     no_cands = _collect_patient_no_candidates(pathology_no, extra_old_nos=extra_old_nos)
     archive_root = get_archive_root_dir(work_dir)
-    if os.path.exists(archive_root):
+    if dir_cache and "arch_dir" in dir_cache:
+        entries = _lookup_indexed_entries(dir_cache["arch_dir"], no_cands)
+        if prefix:
+            for entry in entries:
+                if (entry.startswith(f"{prefix}_") or entry.startswith(f"{prefix}.")) and is_ihc_archived_filename(entry) and not entry.startswith("~$"):
+                    return os.path.join(archive_root, entry)
+        for entry in entries:
+            if _matches_any_patient_no(entry, no_cands, allow_bracket_prefix=True) and is_ihc_archived_filename(entry):
+                return os.path.join(archive_root, entry)
+    elif os.path.exists(archive_root):
         try:
             entries = sorted(os.listdir(archive_root))
             if prefix:
@@ -1072,10 +1239,9 @@ def create_ihc_report_package(work_dir, patient_data, source_archive_file, force
             if os.path.isfile(s) and not os.path.exists(d):
                 shutil.copy2(s, d)
 
-    # Recycle existing IHC report docx first before overwriting
+    # Recycle existing IHC report docx first before overwriting atomically
     if not _paths_same_entry(source_archive_file, ihc_doc_path):
-        backup_before_overwrite(ihc_doc_path, lock_label="免疫组化报告文件")
-        shutil.copy2(source_archive_file, ihc_doc_path)
+        atomic_copy2_with_backup(source_archive_file, ihc_doc_path, lock_label="免疫组化报告文件")
 
     # Remap selected_images paths to the copied IHC photo directory
     orig_selected = patient_data.get("selected_images") or []
@@ -1187,8 +1353,7 @@ def archive_ihc_report(work_dir, patient_data, ihc_data, extra_old_paths=None, e
         safe_delete_path(old_f)
 
     if not _paths_same_entry(ihc_doc_path, target_archive_file):
-        backup_before_overwrite(target_archive_file, lock_label="已归档免疫组化报告文件")
-        shutil.copy2(ihc_doc_path, target_archive_file)
+        atomic_copy2_with_backup(ihc_doc_path, target_archive_file, lock_label="已归档免疫组化报告文件")
     return {
         "success": True,
         "archive_file": target_archive_file,
@@ -1560,35 +1725,74 @@ def sync_status_file_operations(work_dir, patient_data, new_review_status, new_a
     """
     Synchronizes files according to manual status change from management interface:
     - If new_archived_status == 0: removes archive from 已归档报告 and 特殊患者归档
-    - If new_archived_status == 1: packages archive if final report exists
+    - If new_archived_status == 1: requires an existing final_report_path in 病理报告输出 (NEVER falls back to blank word_path)
+      Preserves an already-existing Tier 3 archive untouched when archived stays 1 and review_status only toggles non-review tags (Clarification A1 safe).
     - Handles special archive copying / removing based on review status
+    Returns dict with success, optional error, and archive_dir (str if changed, None if unchanged).
     """
-    p_no = patient_data.get("pathology_no", "")
-    p_name = patient_data.get("name", "")
-    p_diag = patient_data.get("pathology_diag") or patient_data.get("clinical_diagnosis") or "已诊断"
-    prefix = f"{sanitize_filename(p_no)}_{sanitize_filename(p_name)}"
+    rev_str = str(new_review_status or "")
+    old_rev_str = str(patient_data.get("review_status") or "")
+    old_arch = int(patient_data.get("archived") or 0)
+    new_arch = int(new_archived_status or 0)
 
-    # 1. If un-archiving (new_archived_status == 0)
-    if int(new_archived_status) == 0:
+    pat_copy = dict(patient_data)
+    pat_copy["is_pending_review"] = 1 if "待审核" in rev_str else 0
+    pat_copy["is_needs_ihc"] = 1 if "免疫组化" in rev_str else 0
+    pat_copy["is_needs_recut"] = 1 if "重切" in rev_str else 0
+    pat_copy["review_status"] = rev_str
+
+    archive_dir_out = None
+
+    # 1. If un-archiving (new_arch == 0)
+    if new_arch == 0:
         revoke_patient_archive_files(work_dir, patient_data)
+        archive_dir_out = ""
 
-    # 2. If archiving (new_archived_status == 1)
-    elif int(new_archived_status) == 1:
-        report_f = patient_data.get("final_report_path") or patient_data.get("word_path")
-        if report_f and os.path.exists(report_f):
-            pat_copy = dict(patient_data)
-            pat_copy["is_pending_review"] = 1 if "待审核" in new_review_status else 0
-            pat_copy["is_needs_ihc"] = 1 if "免疫组化" in new_review_status else 0
-            pat_copy["is_needs_recut"] = 1 if "重切" in new_review_status else 0
-            pat_copy["review_status"] = new_review_status
-            archive_patient_report(work_dir, pat_copy, report_f, is_from_review=(new_review_status == "完成审核"))
+    # 2. If archiving (new_arch == 1) — strict final_report_path check, no blank fallback
+    elif new_arch == 1:
+        is_pending_or_recut = (rev_str != "完成审核") and ("待审核" in rev_str or "重切" in rev_str)
+        existing_arch = str(patient_data.get("archive_dir") or "").strip()
+        if not existing_arch or not os.path.isfile(existing_arch):
+            existing_arch = find_patient_archive_path(
+                work_dir,
+                patient_data.get("pathology_no", ""),
+                patient_data.get("name", ""),
+                extra_archive_path=existing_arch,
+            )
+        newly_approved = (rev_str == "完成审核" and old_rev_str != "完成审核")
+        if old_arch == 1 and not is_pending_or_recut and not newly_approved and existing_arch and os.path.isfile(existing_arch):
+            # Already archived and keeping archived=1 without entering review/approved transition:
+            # preserve existing Tier 3 archive (protects Clarification A1 external-archive imports).
+            archive_dir_out = existing_arch
+        else:
+            report_f = str(patient_data.get("final_report_path") or "").strip()
+            if not report_f:
+                return {
+                    "success": False,
+                    "error": "该患者尚未保存成品报告，无法设为【已归档】！请先在【报告制作】点击【保存报告并输出】后再归档。"
+                }
+            if not os.path.isfile(report_f):
+                return {
+                    "success": False,
+                    "error": f"未在【病理报告输出】中找到成品报告文件（{os.path.basename(report_f)}），已拒绝归档以防误归档空白报告！若曾手工重命名输出文件，请先重新保存或在综合查询中同步。"
+                }
+            arch_res = archive_patient_report(
+                work_dir,
+                pat_copy,
+                report_f,
+                is_from_review=(rev_str == "完成审核"),
+            )
+            if not arch_res.get("success"):
+                return {"success": False, "error": arch_res.get("error", "归档失败")}
+            archive_dir_out = arch_res.get("archive_dir", "")
 
-    # 3. Synchronize special archives based on review status
-    if int(new_archived_status) in [1, 2]:
-        report_f = patient_data.get("final_report_path") or patient_data.get("word_path")
-        save_special_draft_queue(work_dir, patient_data, report_f)
+    # 3. Synchronize special archives based on review status (only if final_report_path exists)
+    if new_arch in [1, 2]:
+        report_f = str(patient_data.get("final_report_path") or "").strip()
+        if report_f and os.path.isfile(report_f):
+            save_special_draft_queue(work_dir, pat_copy, report_f)
 
-    return {"success": True}
+    return {"success": True, "archive_dir": archive_dir_out}
 
 def get_signing_sheet_dir(work_dir):
     """Returns the path to '工作目录/领取表'."""
@@ -1596,7 +1800,7 @@ def get_signing_sheet_dir(work_dir):
     os.makedirs(p, exist_ok=True)
     return p
 
-def find_patient_archive_path(work_dir, pathology_no, patient_name="", extra_archive_path="", extra_old_nos=None):
+def find_patient_archive_path(work_dir, pathology_no, patient_name="", extra_archive_path="", extra_old_nos=None, dir_cache=None):
     """
     Finds the patient's original (non-IHC) archived report in '工作目录/已归档报告/'.
     Uses primary-key matching on pathology_no (preferring current pathology_no_name prefix first)
@@ -1607,20 +1811,26 @@ def find_patient_archive_path(work_dir, pathology_no, patient_name="", extra_arc
     prefix = f"{p_no_clean}_{p_name_clean}" if p_name_clean else ""
     no_cands = _collect_patient_no_candidates(pathology_no, extra_old_nos=extra_old_nos, extra_old_paths=[extra_archive_path])
 
-    for root_dir in (get_archive_root_dir(work_dir), os.path.join(work_dir, "按患者归档")):
-        if not os.path.exists(root_dir):
-            continue
-        try:
-            entries = sorted(os.listdir(root_dir))
-            if prefix:
-                for entry in entries:
-                    if (entry.startswith(f"{prefix}_") or entry.startswith(f"{prefix}.")) and not is_ihc_archived_filename(entry) and not entry.startswith("~$"):
-                        return os.path.join(root_dir, entry)
+    for cache_key, root_dir in (
+        ("arch_dir", get_archive_root_dir(work_dir)),
+        ("legacy_arch_dir", os.path.join(work_dir, "按患者归档")),
+    ):
+        if dir_cache and cache_key in dir_cache:
+            entries = _lookup_indexed_entries(dir_cache[cache_key], no_cands)
+        else:
+            if not os.path.exists(root_dir):
+                continue
+            try:
+                entries = sorted(os.listdir(root_dir))
+            except Exception:
+                continue
+        if prefix:
             for entry in entries:
-                if _matches_any_patient_no(entry, no_cands, allow_bracket_prefix=True) and not is_ihc_archived_filename(entry):
+                if (entry.startswith(f"{prefix}_") or entry.startswith(f"{prefix}.")) and not is_ihc_archived_filename(entry) and not entry.startswith("~$"):
                     return os.path.join(root_dir, entry)
-        except Exception:
-            pass
+        for entry in entries:
+            if _matches_any_patient_no(entry, no_cands, allow_bracket_prefix=True) and not is_ihc_archived_filename(entry):
+                return os.path.join(root_dir, entry)
 
     if extra_archive_path and os.path.isfile(extra_archive_path) and not is_ihc_archived_filename(extra_archive_path):
         return extra_archive_path
@@ -1758,7 +1968,7 @@ def _find_docx_inside_dir(dir_path):
     return ""
 
 
-def collect_patient_doc_paths(work_dir, patient_data, ihc_data=None):
+def collect_patient_doc_paths(work_dir, patient_data, ihc_data=None, dir_cache=None):
     """
     Collect all existing Word document paths across the 3 tiers for a patient (ignoring '~$' temp files):
       - Tier 1 ('entry'):   entry (未归档报告/病理报告录入)
@@ -1797,7 +2007,12 @@ def collect_patient_doc_paths(work_dir, patient_data, ihc_data=None):
                 if os.path.isfile(cand_out):
                     out_p = cand_out
             if not out_p or not os.path.isfile(out_p):
-                for fn in sorted(os.listdir(out_dir)):
+                out_entries = (
+                    _lookup_indexed_entries(dir_cache["out_dir"], [p_no])
+                    if (dir_cache and "out_dir" in dir_cache)
+                    else sorted(os.listdir(out_dir))
+                )
+                for fn in out_entries:
                     if not fn.startswith("~$") and fn.lower().endswith(".docx") and _matches_patient_no(fn, p_no):
                         out_p = os.path.join(out_dir, fn)
                         break
@@ -1808,28 +2023,28 @@ def collect_patient_doc_paths(work_dir, patient_data, ihc_data=None):
         ("draft_recut", "重切", "特殊患者归档/重切"),
         ("draft_approved", "完成审核", "特殊患者归档/完成审核"),
     ):
-        fdir = _find_special_cat_folder(work_dir, cat_name, p_no, p_name)
+        fdir = _find_special_cat_folder(work_dir, cat_name, p_no, p_name, dir_cache=dir_cache)
         if fdir:
             _add(role, "draft", label, _find_docx_inside_dir(fdir))
 
     # Tier 3: Regular archive
     arch_p = patient_data.get("archive_dir") or ""
     if not arch_p or not os.path.isfile(arch_p):
-        arch_p = find_patient_archive_path(work_dir, p_no, p_name, extra_archive_path=arch_p)
+        arch_p = find_patient_archive_path(work_dir, p_no, p_name, extra_archive_path=arch_p, dir_cache=dir_cache)
     _add("archive", "archive", "已归档报告", arch_p)
 
     # IHC Tier 2 & 3
     if ihc_data is not None:
         ihc_doc_p = ihc_data.get("ihc_doc_path") or ""
         if not ihc_doc_p or not os.path.isfile(ihc_doc_p):
-            ihc_dir = ihc_data.get("ihc_dir") or find_patient_ihc_folder(work_dir, p_no, p_name)
+            ihc_dir = ihc_data.get("ihc_dir") or find_patient_ihc_folder(work_dir, p_no, p_name, dir_cache=dir_cache)
             if ihc_dir:
                 ihc_doc_p = _find_docx_inside_dir(ihc_dir)
         _add("ihc_draft", "ihc_draft", "免疫组化草稿", ihc_doc_p)
 
         ihc_arch_p = ihc_data.get("archive_file") or ""
         if not ihc_arch_p or not os.path.isfile(ihc_arch_p):
-            ihc_arch_p = find_patient_ihc_archive_path(work_dir, p_no, p_name, extra_archive_path=ihc_arch_p)
+            ihc_arch_p = find_patient_ihc_archive_path(work_dir, p_no, p_name, extra_archive_path=ihc_arch_p, dir_cache=dir_cache)
         _add("ihc_archive", "ihc_archive", "已归档免疫组化报告", ihc_arch_p)
 
     return docs
@@ -1919,13 +2134,13 @@ def remap_doc_sync_meta_paths(existing_meta, renamed_pairs):
     return {"files": updated_files}
 
 
-def inspect_patient_doc_sync(work_dir, patient_data, ihc_data=None):
+def inspect_patient_doc_sync(work_dir, patient_data, ihc_data=None, dir_cache=None):
     """
     Compare current disk files against recorded SHA-256 fingerprints in patients.doc_sync_meta
     (and ihc_reports.doc_sync_meta if ihc_data is provided).
     Returns detailed external-modification state grouped cleanly by the 3 tiers.
     """
-    existing_docs = collect_patient_doc_paths(work_dir, patient_data, ihc_data=ihc_data)
+    existing_docs = collect_patient_doc_paths(work_dir, patient_data, ihc_data=ihc_data, dir_cache=dir_cache)
     patient_files_meta = _parse_sync_meta((patient_data or {}).get("doc_sync_meta")).get("files", {})
     ihc_files_meta = _parse_sync_meta((ihc_data or {}).get("doc_sync_meta")).get("files", {}) if ihc_data is not None else {}
 
@@ -2019,8 +2234,6 @@ def distribute_docx_copy(src_path, dst_paths, lock_label="报告文件"):
             copied.append(dst_p)
             continue
         os.makedirs(os.path.dirname(dst_p), exist_ok=True)
-        _ensure_writable(dst_p, lock_label=lock_label)
-        backup_before_overwrite(dst_p, lock_label=lock_label)
-        shutil.copy2(src_path, dst_p)
+        atomic_copy2_with_backup(src_path, dst_p, lock_label=lock_label)
         copied.append(dst_p)
     return copied

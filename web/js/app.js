@@ -7,9 +7,39 @@ function startApp() {
     todayPatients: [],
     selectedPatient: null,
     isEditMode: false,
+    isSubmittingPatient: false,
     imageCount: 1,
-    checkNoTimer: null
+    checkNoTimer: null,
+    searchReqSeq: 0
   };
+
+  // Unified native JS error alert helper (for compatibility & visibility on Win7/legacy browsers)
+  function alertError(message) {
+    alert("⚠️ " + String(message || "操作失败，请检查后重试"));
+  }
+
+  // Per-patient in-flight save/print queue for silent Save -> Archive coordination (C1)
+  // key: `normal:${pNo}` or `ihc:${pNo}` -> { promise, snapVersion, kind, source }
+  const inFlightSaves = new Map();
+
+  function registerInFlightSave(key, snapVersion, kind, source, taskPromise) {
+    const prev = inFlightSaves.get(key);
+    const wrapped = Promise.resolve(taskPromise).catch((err) => ({
+      success: false,
+      error: (err && err.message) ? err.message : String(err || "保存异常")
+    }));
+    const combined = prev
+      ? Promise.all([prev.promise, wrapped]).then(([, curRes]) => curRes)
+      : wrapped;
+    const entry = { promise: combined, snapVersion, kind, source };
+    inFlightSaves.set(key, entry);
+    combined.finally(() => {
+      if (inFlightSaves.get(key) === entry) {
+        inFlightSaves.delete(key);
+      }
+    });
+    return combined;
+  }
 
   // Elements
   const tabs = document.querySelectorAll(".nav-tab-btn");
@@ -17,9 +47,9 @@ function startApp() {
   // Refresh all active workspace patient lists after sync or rename/rearchive
   function refreshAllPatientListsQuietly() {
     try { if (typeof loadTodayPatients === "function") loadTodayPatients(); } catch (_) {}
-    try { if (typeof loadMakingPatients === "function" && makingState && makingState.patients) loadMakingPatients(false); } catch (_) {}
-    try { if (typeof loadReviewPatients === "function" && reviewState && reviewState.patients) loadReviewPatients(false); } catch (_) {}
-    try { if (typeof loadIhcPatients === "function" && ihcState && ihcState.patients) loadIhcPatients(false); } catch (_) {}
+    try { if (typeof loadMakingPatients === "function" && makingState && makingState.patients) loadMakingPatients(false, false); } catch (_) {}
+    try { if (typeof loadReviewPatients === "function" && reviewState && reviewState.patients) loadReviewPatients(false, false); } catch (_) {}
+    try { if (typeof loadIhcPatients === "function" && ihcState && ihcState.patients) loadIhcPatients(false, false); } catch (_) {}
     try {
       const searchTab = document.getElementById("tab-search");
       if (searchTab && searchTab.classList.contains("active") && typeof doSearch === "function") doSearch();
@@ -71,10 +101,10 @@ function startApp() {
             }
             if (archData.patient) savedPatient = archData.patient;
           } else if (!archData.cancelled) {
-            showToast("重新归档失败: " + (archData.error || "未知错误"), "error");
+            alertError("重新归档失败：\n\n" + (archData.error || "未知错误"));
           }
         } catch (archErr) {
-          showToast("重新归档请求异常: " + archErr.message, "error");
+          alertError("重新归档请求异常：" + archErr.message);
         }
       } else {
         showToast("已将原报告标注为【需要重新归档】", "info");
@@ -101,10 +131,10 @@ function startApp() {
               savedPatient = Object.assign({}, savedPatient, { ihc_report: ihcArchData.ihc_report || ihcArchData.patient.ihc_report });
             }
           } else if (!ihcArchData.cancelled) {
-            showToast("免疫组化重新归档失败: " + (ihcArchData.error || "未知错误"), "error");
+            alertError("免疫组化重新归档失败：\n\n" + (ihcArchData.error || "未知错误"));
           }
         } catch (ihcErr) {
-          showToast("免疫组化重新归档请求异常: " + ihcErr.message, "error");
+          alertError("免疫组化重新归档请求异常：" + ihcErr.message);
         }
       } else {
         showToast("已将免疫组化报告标注为【需要重新归档】", "info");
@@ -298,6 +328,7 @@ function startApp() {
   const formModeTitle = document.getElementById("form-mode-title");
   const editCancelBtnBox = document.getElementById("edit-cancel-btn-box");
   const btnCancelEdit = document.getElementById("btn-cancel-edit");
+  const btnSubmitPatient = document.getElementById("btn-submit-patient");
   const btnSubmitText = document.getElementById("btn-submit-text");
 
   const pathologyPrefix = document.getElementById("pathology-prefix");
@@ -634,10 +665,10 @@ function startApp() {
       } else if (data.found) {
         showToast(data.message, "success");
       } else {
-        showToast(data.message, "error");
+        alertError(data.message);
       }
     } catch (e) {
-      showToast("查询临床照片失败: " + e.message, "error");
+      alertError("查询临床照片失败: " + e.message);
     }
   }
 
@@ -686,7 +717,7 @@ function startApp() {
       }
       showToast(successMsg, "success");
     } catch (err) {
-      showToast("复制失败，请手动复制: " + text, "error");
+      alertError("复制失败，请手动复制: " + text);
     }
   }
 
@@ -712,7 +743,7 @@ function startApp() {
       } else if (targetId === "tab-review") {
         loadReviewPatients(true);
       } else if (targetId === "tab-ihc") {
-        loadIhcPatients();
+        loadIhcPatients(true);
       } else if (targetId === "tab-output") {
         initOutputDefaultFilters();
         loadOutputRegularPatients();
@@ -859,7 +890,7 @@ function startApp() {
         loadTodayPatients();
       }
     } catch (err) {
-      showToast("无法连接系统后台: " + err.message, "error");
+      alertError("无法连接系统后台: " + err.message);
     }
   }
 
@@ -886,10 +917,10 @@ function startApp() {
         setupWizardModal.style.display = "none";
         checkSystemStatus();
       } else {
-        showToast(data.error || "初始化失败", "error");
+        alertError(data.error || "初始化失败");
       }
     } catch (err) {
-      showToast("初始化请求异常: " + err.message, "error");
+      alertError("初始化请求异常: " + err.message);
     }
   });
 
@@ -916,10 +947,10 @@ function startApp() {
         showToast("系统设置已更新！", "success");
         checkSystemStatus();
       } else {
-        showToast(data.error || "保存失败", "error");
+        alertError(data.error || "保存失败");
       }
     } catch (err) {
-      showToast("请求失败: " + err.message, "error");
+      alertError("请求失败: " + err.message);
     }
   });
 
@@ -1128,6 +1159,7 @@ function startApp() {
   // ================= Patient Form Submit (Create / Edit) =================
   patientForm.addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (state.isSubmittingPatient) return;
 
     const pathologyNo = pathologyNoInput.value.trim().toUpperCase();
     const name = patientNameInput.value.trim();
@@ -1144,12 +1176,12 @@ function startApp() {
     const sites = getBiopsySiteValues();
 
     if (!pathologyNo) {
-      showToast("请输入病理号", "error");
+      alertError("请输入病理号");
       pathologyNoInput.focus();
       return;
     }
     if (!name) {
-      showToast("请输入患者姓名", "error");
+      alertError("请输入患者姓名");
       patientNameInput.focus();
       return;
     }
@@ -1169,6 +1201,11 @@ function startApp() {
       biopsy_sites: sites,
       medical_history: history
     };
+
+    const origSubmitText = btnSubmitText ? btnSubmitText.textContent : "";
+    state.isSubmittingPatient = true;
+    if (btnSubmitPatient) btnSubmitPatient.disabled = true;
+    if (btnSubmitText) btnSubmitText.textContent = state.isEditMode ? "正在保存修改..." : "正在保存并生成...";
 
     try {
       let data;
@@ -1220,17 +1257,23 @@ function startApp() {
         }
         await loadTodayPatients();
         if (makingState && makingState.patients) {
-          loadMakingPatients();
+          loadMakingPatients(false, false);
         }
 
         if (savedPatient) {
           selectPatient(savedPatient);
         }
-      } else {
-        showToast(data.error || "保存失败", "error");
+      } else if (!data.cancelled) {
+        alertError(data.error || "保存失败");
       }
     } catch (err) {
-      showToast("提交异常: " + err.message, "error");
+      alertError("提交异常：" + err.message);
+    } finally {
+      state.isSubmittingPatient = false;
+      if (btnSubmitPatient) btnSubmitPatient.disabled = false;
+      if (btnSubmitText) {
+        btnSubmitText.textContent = state.isEditMode ? "保存修改并同步Word文件" : (origSubmitText === "正在保存修改..." ? "保存并生成病理报告" : "保存并生成病理报告");
+      }
     }
   });
 
@@ -1441,10 +1484,10 @@ function startApp() {
       if (data.success) {
         showToast("已在本地 Word 中打开文件", "success");
       } else {
-        showToast(data.error || "无法打开文件", "error");
+        alertError(data.error || "无法打开文件");
       }
     } catch (e) {
-      showToast("打开异常: " + e.message, "error");
+      alertError("打开异常: " + e.message);
     }
   });
 
@@ -1461,10 +1504,10 @@ function startApp() {
       if (data.success) {
         showToast("已在资源管理器中打开文件夹", "success");
       } else {
-        showToast(data.error || "无法打开文件夹", "error");
+        alertError(data.error || "无法打开文件夹");
       }
     } catch (e) {
-      showToast("打开异常: " + e.message, "error");
+      alertError("打开异常: " + e.message);
     }
   });
 
@@ -1549,6 +1592,7 @@ function startApp() {
 
   // ================= Search Workspace Logic (Requirement 2) =================
   async function doSearch(options = {}) {
+    const reqSeq = ++state.searchReqSeq;
     const showRefreshToast = !!(options && options.showRefreshToast);
     const params = new URLSearchParams();
     if (searchReportStartDateInput && searchReportStartDateInput.value) params.append("report_start_date", searchReportStartDateInput.value);
@@ -1570,6 +1614,7 @@ function startApp() {
     try {
       const res = await fetch(`/api/patients/search?${params.toString()}`, { cache: "no-store" });
       const data = await res.json();
+      if (reqSeq !== state.searchReqSeq) return;
       if (data.success) {
         const patients = data.patients || [];
         renderSearchResults(patients);
@@ -1581,9 +1626,13 @@ function startApp() {
             showToast(`列表已刷新（共 ${patients.length} 条），状态与文件已同步至最新！`, "success");
           }
         }
+      } else {
+        alertError("查询失败：" + (data.error || "未知错误"));
       }
     } catch (e) {
-      showToast("查询异常: " + e.message, "error");
+      if (reqSeq === state.searchReqSeq) {
+        alertError("查询异常：" + e.message);
+      }
     }
   }
 
@@ -1971,12 +2020,12 @@ function startApp() {
         showToast(data.message, "success");
         statusChangeModal.style.display = "none";
         doSearch();
-        loadMakingPatients();
-      } else {
-        showToast("修改状态失败: " + data.error, "error");
+        loadMakingPatients(false, false);
+      } else if (!data.cancelled) {
+        alertError("修改状态失败：\n\n" + (data.error || "未知错误"));
       }
     } catch (err) {
-      showToast("请求异常: " + err.message, "error");
+      alertError("请求异常：" + err.message);
     } finally {
       btnSubmitStatusModal.disabled = false;
       btnSubmitStatusModal.innerHTML = `<span>💾 保存修改并同步文件</span>`;
@@ -2017,12 +2066,12 @@ function startApp() {
         deletePatientModal.style.display = "none";
         doSearch();
         loadTodayPatients();
-        loadMakingPatients();
-      } else {
-        showToast("删除失败: " + data.error, "error");
+        loadMakingPatients(false, false);
+      } else if (!data.cancelled) {
+        alertError("删除失败：\n\n" + (data.error || "未知错误"));
       }
     } catch (err) {
-      showToast("删除请求异常: " + err.message, "error");
+      alertError("删除请求异常：" + err.message);
     } finally {
       btnConfirmDeleteModal.disabled = false;
       btnConfirmDeleteModal.innerHTML = `<span>🗑️ 确认彻底删除</span>`;
@@ -2046,7 +2095,11 @@ function startApp() {
     slots: [], // [{slot: 1, site: "...", photo: photoObj|null}]
     imageCount: 1,
     recommendedTemplates: [],
-    defaultsInitialized: false
+    defaultsInitialized: false,
+    hasUnsavedChanges: false,
+    editVersion: 0,
+    photoReqSeq: 0,
+    listReqSeq: 0
   };
 
   const makingFilterDate = document.getElementById("making-filter-date");
@@ -2105,6 +2158,26 @@ function startApp() {
   const btnMkSaveReport = document.getElementById("btn-mk-save-report");
   const btnMkArchiveReport = document.getElementById("btn-mk-archive-report");
 
+  function markMakingDirty() {
+    if (!makingState.selectedPatient) return;
+    makingState.hasUnsavedChanges = true;
+    makingState.editVersion += 1;
+    mkSaveStatus.textContent = "有未保存修改";
+    mkSaveStatus.style.color = "var(--warning)";
+  }
+
+  [mkMicroscopicDesc, mkPathologyDiag].forEach(el => {
+    if (el) {
+      el.addEventListener("input", markMakingDirty);
+      el.addEventListener("change", markMakingDirty);
+    }
+  });
+  [mkIsPendingReview, mkIsNeedsIhc, mkIsNeedsRecut].forEach(el => {
+    if (el) {
+      el.addEventListener("change", markMakingDirty);
+    }
+  });
+
   function initMakingDefaultDates() {
     if (!makingState.defaultsInitialized && makingFilterDate) {
       makingFilterDate.value = getTodayDateStr();
@@ -2113,7 +2186,8 @@ function startApp() {
   }
 
   // Load patients for Report Making
-  async function loadMakingPatients(reloadSelectedPhotos = false) {
+  async function loadMakingPatients(reloadSelectedPhotos = false, syncEditor = reloadSelectedPhotos) {
+    const reqSeq = ++makingState.listReqSeq;
     try {
       initMakingDefaultDates();
       const repDateVal = makingFilterDate ? (makingFilterDate.value || "") : "";
@@ -2128,27 +2202,36 @@ function startApp() {
       if (flagVal && flagVal !== "ALL") params.set("flag_filter", flagVal);
       if (kwVal) params.set("keyword", kwVal);
 
-      makingPatientList.innerHTML = `<div class="patient-list-empty">正在加载报告列表...</div>`;
+      if (!makingState.patients.length || syncEditor) {
+        makingPatientList.innerHTML = `<div class="patient-list-empty">正在加载报告列表...</div>`;
+      }
       const res = await fetch(`/api/patients/report_making?${params.toString()}`);
       const data = await res.json();
+      if (reqSeq !== makingState.listReqSeq) return;
 
       if (data.success) {
         makingState.patients = data.patients;
         makingCountBadge.textContent = `${data.count} 人`;
         renderMakingPatientList();
 
-        // If previously selected patient exists in list, re-select
+        // Update selectedPatient metadata silently; only reload editor inputs when explicitly requested & clean
         if (makingState.selectedPatient) {
           const found = data.patients.find(p => p.pathology_no === makingState.selectedPatient.pathology_no);
           if (found) {
-            selectMakingPatient(found, reloadSelectedPhotos);
+            if (syncEditor && !makingState.hasUnsavedChanges) {
+              selectMakingPatient(found, reloadSelectedPhotos, false);
+            } else {
+              makingState.selectedPatient = found;
+            }
           }
         }
       } else {
         makingPatientList.innerHTML = `<div class="patient-list-empty" style="color: var(--danger);">${data.error}</div>`;
       }
     } catch (err) {
-      makingPatientList.innerHTML = `<div class="patient-list-empty" style="color: var(--danger);">加载失败: ${err.message}</div>`;
+      if (reqSeq === makingState.listReqSeq) {
+        makingPatientList.innerHTML = `<div class="patient-list-empty" style="color: var(--danger);">加载失败: ${err.message}</div>`;
+      }
     }
   }
 
@@ -2217,6 +2300,8 @@ function startApp() {
       }
     }
     makingState.selectedPatient = effPatient;
+    makingState.hasUnsavedChanges = false;
+    makingState.editVersion += 1;
     makingEmptyHint.style.display = "none";
     makingEditorPanel.style.display = "flex";
 
@@ -2258,10 +2343,17 @@ function startApp() {
 
   // Fetch photos from patient's directory and setup slots
   async function fetchPatientPhotosAndSetupSlots(patient) {
+    const reqSeq = ++makingState.photoReqSeq;
+    const targetNo = patient.pathology_no;
     try {
       mkAvailablePhotosList.innerHTML = `<div class="photo-strip-empty">正在扫描照片...</div>`;
-      const res = await fetch(`/api/patients/${encodeURIComponent(patient.pathology_no)}/photos`);
+      const res = await fetch(`/api/patients/${encodeURIComponent(targetNo)}/photos`);
       const data = await res.json();
+
+      // Guard against stale async photo response after rapid patient switching
+      if (reqSeq !== makingState.photoReqSeq || !makingState.selectedPatient || makingState.selectedPatient.pathology_no !== targetNo) {
+        return;
+      }
 
       if (data.success) {
         makingState.photos = data.photos || [];
@@ -2283,7 +2375,9 @@ function startApp() {
         mkAvailablePhotosList.innerHTML = `<div class="photo-strip-empty" style="color: var(--danger);">${data.error}</div>`;
       }
     } catch (e) {
-      mkAvailablePhotosList.innerHTML = `<div class="photo-strip-empty" style="color: var(--danger);">读取照片失败: ${e.message}</div>`;
+      if (reqSeq === makingState.photoReqSeq) {
+        mkAvailablePhotosList.innerHTML = `<div class="photo-strip-empty" style="color: var(--danger);">读取照片失败: ${e.message}</div>`;
+      }
     }
   }
 
@@ -2338,6 +2432,7 @@ function startApp() {
         } else {
           mkMicroscopicDesc.value = t.desc;
         }
+        markMakingDirty();
         showToast(`已追加推荐模板【${t.name}】至镜下描述`, "success");
       });
 
@@ -2460,12 +2555,14 @@ function startApp() {
       const siteInput = card.querySelector(".slot-site-input");
       siteInput.addEventListener("input", (e) => {
         s.site = e.target.value;
+        markMakingDirty();
       });
 
       const photoSelect = card.querySelector(".slot-photo-select");
       photoSelect.addEventListener("change", (e) => {
         const chosenPath = e.target.value;
         s.photo = makingState.photos.find(p => p.path === chosenPath) || null;
+        markMakingDirty();
         renderMakingSlots();
       });
 
@@ -2486,6 +2583,7 @@ function startApp() {
         if (clearBtn) {
           clearBtn.addEventListener("click", () => {
             s.photo = null;
+            markMakingDirty();
             renderMakingSlots();
           });
         }
@@ -2506,7 +2604,7 @@ function startApp() {
   btnMkAddSlot.addEventListener("click", () => {
     const nextSlotNo = makingState.slots.length + 1;
     if (nextSlotNo > 9) {
-      showToast("报告模板最多支持 9 张图片预留位", "error");
+      alertError("报告模板最多支持 9 张图片预留位");
       return;
     }
     makingState.slots.push({
@@ -2515,6 +2613,7 @@ function startApp() {
       photo: null
     });
     makingState.imageCount = makingState.slots.length;
+    markMakingDirty();
     renderMakingSlots();
     showToast(`已增加第 ${nextSlotNo} 个图片预留位`, "success");
   });
@@ -2526,6 +2625,7 @@ function startApp() {
     // Renumber remaining slots
     makingState.slots.forEach((s, i) => s.slot = i + 1);
     makingState.imageCount = makingState.slots.length;
+    markMakingDirty();
     renderMakingSlots();
   }
 
@@ -2540,6 +2640,7 @@ function startApp() {
         s.photo = matched;
       }
     });
+    markMakingDirty();
     renderMakingSlots();
     showToast("已按照图片编号完成一键自动排版！", "success");
   });
@@ -2553,19 +2654,29 @@ function startApp() {
       const data = await res.json();
       if (data.success && data.auto_diagnosis) {
         mkPathologyDiag.value = data.auto_diagnosis;
+        markMakingDirty();
         showToast("已根据图片命名重新合成病理诊断！", "success");
       } else {
-        showToast("未能从图片命名中提取出有效诊断", "error");
+        alertError("未能从图片命名中提取出有效诊断");
       }
     } catch (e) {
-      showToast("合成诊断失败: " + e.message, "error");
+      alertError("合成诊断失败: " + e.message);
     }
   });
 
   // Refresh photos button
   btnMkRefreshPhotos.addEventListener("click", async () => {
     if (!makingState.selectedPatient) return;
+    const targetNo = makingState.selectedPatient.pathology_no;
+    const prevDiag = mkPathologyDiag.value;
+    const prevSlotsSig = JSON.stringify(makingState.slots.map(s => [s.slot, s.site || "", s.photo ? s.photo.path : null]));
     await fetchPatientPhotosAndSetupSlots(makingState.selectedPatient);
+    if (makingState.selectedPatient && makingState.selectedPatient.pathology_no === targetNo) {
+      const nextSlotsSig = JSON.stringify(makingState.slots.map(s => [s.slot, s.site || "", s.photo ? s.photo.path : null]));
+      if (makingState.selectedPatient.final_report_path && (mkPathologyDiag.value !== prevDiag || nextSlotsSig !== prevSlotsSig)) {
+        markMakingDirty();
+      }
+    }
     showToast("已重新扫描病理照片目录！", "success");
   });
 
@@ -2573,6 +2684,9 @@ function startApp() {
   btnMkSaveReport.addEventListener("click", async () => {
     if (!makingState.selectedPatient) return;
     const p = makingState.selectedPatient;
+    const targetNo = p.pathology_no;
+    const saveKey = "normal:" + targetNo;
+    const snapVersion = makingState.editVersion;
 
     const selectedImgs = makingState.slots.map(s => ({
       slot: s.slot,
@@ -2583,7 +2697,7 @@ function startApp() {
     const biopsySites = makingState.slots.map(s => (s.site || "").trim());
 
     const payload = {
-      pathology_no: p.pathology_no,
+      pathology_no: targetNo,
       microscopic_desc: mkMicroscopicDesc.value.trim(),
       pathology_diag: mkPathologyDiag.value.trim(),
       selected_images: selectedImgs,
@@ -2597,42 +2711,58 @@ function startApp() {
     btnMkSaveReport.disabled = true;
     btnMkSaveReport.innerHTML = `<span>⏳ 保存中...</span>`;
 
-    try {
-      const data = await fetchJsonWithSafetyConfirm("/api/reports/save", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      });
+    const taskPromise = (async () => {
+      try {
+        const data = await fetchJsonWithSafetyConfirm("/api/reports/save", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
 
-      if (data.success) {
-        showToast(data.message, "success");
-        if (data.duplicate_clinical_photos) {
-          alert(data.duplicate_prompt || "【提示】该患者在临床照片母目录中匹配到多个重名文件夹，无法自动归档临床照片！\n已在资源管理器中同时打开【临床照片母目录】和【特殊归档目标目录】，请操作者手动筛选并将正确的照片文件夹归档复制。");
+        if (data.success) {
+          showToast(data.message, "success");
+          if (data.duplicate_clinical_photos) {
+            alert(data.duplicate_prompt || "【提示】该患者在临床照片母目录中匹配到多个重名文件夹，无法自动归档临床照片！\n已在资源管理器中同时打开【临床照片母目录】和【特殊归档目标目录】，请操作者手动筛选并将正确的照片文件夹归档复制。");
+          }
+          const stillSelected = makingState.selectedPatient && makingState.selectedPatient.pathology_no === targetNo;
+          if (stillSelected) {
+            makingState.selectedPatient = data.patient;
+            if (data.synced_forward && data.patient) {
+              await selectMakingPatient(data.patient, true, false);
+            } else if (makingState.editVersion === snapVersion) {
+              makingState.hasUnsavedChanges = false;
+            }
+            mkSaveStatus.textContent = data.synced_forward
+              ? `已导入外部Word修改 (${new Date().toLocaleTimeString()})`
+              : `已保存并输出 (${new Date().toLocaleTimeString()})`;
+            mkSaveStatus.style.color = "var(--success)";
+          }
+          loadMakingPatients(false, false);
+          return data;
+        } else {
+          if (!data.cancelled) {
+            alertError("保存失败：\n\n" + (data.error || "未知错误"));
+          }
+          return data;
         }
-        makingState.selectedPatient = data.patient;
-        if (data.synced_forward && data.patient) {
-          await selectMakingPatient(data.patient, true, false);
-        }
-        mkSaveStatus.textContent = data.synced_forward
-          ? `已导入外部Word修改 (${new Date().toLocaleTimeString()})`
-          : `已保存并输出 (${new Date().toLocaleTimeString()})`;
-        mkSaveStatus.style.color = "var(--success)";
-        loadMakingPatients();
-      } else {
-        showToast(`保存失败: ${data.error}`, "error");
+      } catch (e) {
+        alertError("保存异常（网络或系统错误）：" + e.message);
+        return { success: false, error: e.message };
+      } finally {
+        btnMkSaveReport.disabled = false;
+        btnMkSaveReport.innerHTML = `<span>💾 保存报告并输出 (2.7)</span>`;
       }
-    } catch (e) {
-      showToast(`网络或系统异常: ${e.message}`, "error");
-    } finally {
-      btnMkSaveReport.disabled = false;
-      btnMkSaveReport.innerHTML = `<span>💾 保存报告并输出 (2.7)</span>`;
-    }
+    })();
+
+    await registerInFlightSave(saveKey, snapVersion, "save", "making", taskPromise);
   });
 
-  // Archive Report (2.8 & Requirement 3)
+  // Archive Report (2.8 & Requirement 3 — Unified C1 silent queue + B2 unsaved guard)
   btnMkArchiveReport.addEventListener("click", async () => {
     if (!makingState.selectedPatient) return;
-    const p = makingState.selectedPatient;
+    let p = makingState.selectedPatient;
+    const targetNo = p.pathology_no;
+    const saveKey = "normal:" + targetNo;
 
     // Check prohibition for 待审核 and 重切 (unless already 完成审核; IHC-only follows regular archiving)
     const isApproved = (p.review_status === "完成审核") && !mkIsPendingReview.checked && !(mkIsNeedsRecut && mkIsNeedsRecut.checked);
@@ -2644,6 +2774,71 @@ function startApp() {
       return;
     }
 
+    // C1: If a save/print for this patient is currently in flight, wait silently for it to complete first
+    const pendingSave = inFlightSaves.get(saveKey);
+    if (pendingSave) {
+      const editedAfterSnap = makingState.hasUnsavedChanges && (
+        pendingSave.source !== "making" || makingState.editVersion > pendingSave.snapVersion
+      );
+      if (editedAfterSnap) {
+        alert("⚠️ 检测到您在保存过程中又修改了报告内容！\n\n请等待当前保存完成后，重新点击【保存报告并输出】，再执行【一键归档】。");
+        return;
+      }
+      btnMkArchiveReport.disabled = true;
+      btnMkArchiveReport.innerHTML = `<span>⏳ 等待保存完成...</span>`;
+      let saveRes;
+      try {
+        saveRes = await pendingSave.promise;
+      } finally {
+        btnMkArchiveReport.disabled = false;
+        btnMkArchiveReport.innerHTML = `<span>📦 一键归档 (2.8)</span>`;
+      }
+      if (!saveRes || !saveRes.success) {
+        if (!saveRes || !saveRes.cancelled) {
+          alertError("前序保存未成功，已自动取消归档！请先解决保存错误后重试。");
+        }
+        return;
+      }
+      if (saveRes.synced_forward) {
+        alert("ℹ️ 已优先导入外部 Word 的最新修改内容。\n\n请核对当前报告内容无误后，再点击【一键归档】！");
+        return;
+      }
+      if (saveRes.patient) {
+        p = saveRes.patient;
+        if (makingState.selectedPatient && makingState.selectedPatient.pathology_no === targetNo) {
+          makingState.selectedPatient = p;
+        }
+      } else if (makingState.selectedPatient && makingState.selectedPatient.pathology_no === targetNo) {
+        p = makingState.selectedPatient;
+      }
+      if (makingState.selectedPatient && makingState.selectedPatient.pathology_no === targetNo && makingState.hasUnsavedChanges) {
+        alert("⚠️ 【存在未保存的修改】\n\n请先点击【保存报告并输出】，再点击【一键归档】！");
+        return;
+      }
+    } else {
+      // B2: Hard reject unsaved or un-output reports
+      if (!p.final_report_path) {
+        alert("⚠️ 【无法归档】\n\n该报告尚未制作并保存输出（未生成成品报告）！\n请先点击【保存报告并输出】，确认内容无误后再点击【一键归档】。");
+        return;
+      }
+      if (makingState.hasUnsavedChanges) {
+        alert("⚠️ 【存在未保存的修改】\n\n当前报告页面有尚未保存的改动，为防止将旧版内容归档，请先点击【保存报告并输出】，再点击【一键归档】！");
+        return;
+      }
+    }
+
+    // Re-check pending/recut status safely (never read another patient's DOM checkboxes if user switched mid-wait)
+    const stillOnTarget = !!(makingState.selectedPatient && makingState.selectedPatient.pathology_no === targetNo);
+    const chkPending = stillOnTarget ? mkIsPendingReview.checked : (p.is_pending_review == 1);
+    const chkRecut = stillOnTarget ? !!(mkIsNeedsRecut && mkIsNeedsRecut.checked) : (p.is_needs_recut == 1);
+    const finalIsApproved = (p.review_status === "完成审核") && !chkPending && !chkRecut;
+    const finalIsPending = chkPending || (!finalIsApproved && (p.is_pending_review == 1 || (p.review_status && p.review_status.includes("待审核"))));
+    const finalIsRecut = chkRecut || (!finalIsApproved && (p.is_needs_recut == 1 || (p.review_status && p.review_status.includes("重切"))));
+    if (finalIsPending || finalIsRecut) {
+      alert("⚠️ 【禁止直接归档】\n\n该报告已被标记为【待审核 / 重切】，请移步【报告审核】工作区完成专家审核后再进行归档。");
+      return;
+    }
+
     btnMkArchiveReport.disabled = true;
     btnMkArchiveReport.innerHTML = `<span>⏳ 归档中...</span>`;
 
@@ -2651,7 +2846,7 @@ function startApp() {
       const data = await fetchJsonWithSafetyConfirm("/api/reports/archive", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ pathology_no: p.pathology_no, source: isApproved ? "review" : "maker" })
+        body: JSON.stringify({ pathology_no: p.pathology_no, source: finalIsApproved ? "review" : "maker" })
       });
 
       if (data.success) {
@@ -2659,14 +2854,15 @@ function startApp() {
         if (data.duplicate_clinical_photos) {
           alert(data.duplicate_prompt || "【提示】该患者在临床照片母目录中匹配到多个重名文件夹，无法自动归档临床照片！\n已在资源管理器中同时打开【临床照片母目录】和【特殊归档目标目录】，请操作者手动筛选并将正确的照片文件夹归档复制。");
         }
-        makingState.selectedPatient = data.patient;
-        loadMakingPatients();
-      } else {
-        alert("归档失败: " + data.error);
-        showToast(`归档失败: ${data.error}`, "error");
+        if (makingState.selectedPatient && makingState.selectedPatient.pathology_no === targetNo && data.patient) {
+          makingState.selectedPatient = data.patient;
+        }
+        loadMakingPatients(false, false);
+      } else if (!data.cancelled) {
+        alertError("归档失败：\n\n" + (data.error || "未知错误"));
       }
     } catch (e) {
-      showToast(`归档异常: ${e.message}`, "error");
+      alertError("归档异常：" + e.message);
     } finally {
       btnMkArchiveReport.disabled = false;
       btnMkArchiveReport.innerHTML = `<span>📦 一键归档 (2.8)</span>`;
@@ -2691,7 +2887,7 @@ function startApp() {
         body: JSON.stringify({ path: reportPath })
       });
     } else {
-      showToast("当前报告文件尚未生成", "error");
+      alertError("当前报告文件尚未生成");
     }
   });
 
@@ -2707,10 +2903,10 @@ function startApp() {
           body: JSON.stringify({ path: reportPath })
         });
       } catch (err) {
-        showToast("打开资源管理器异常: " + err.message, "error");
+        alertError("打开资源管理器异常: " + err.message);
       }
     } else {
-      showToast("当前报告文件尚未生成", "error");
+      alertError("当前报告文件尚未生成");
     }
   });
 
@@ -2718,6 +2914,9 @@ function startApp() {
   btnMkPrintReport.addEventListener("click", async () => {
     if (!makingState.selectedPatient) return;
     const p = makingState.selectedPatient;
+    const targetNo = p.pathology_no;
+    const saveKey = "normal:" + targetNo;
+    const snapVersion = makingState.editVersion;
 
     const selectedImgs = makingState.slots.map(s => ({
       slot: s.slot,
@@ -2726,7 +2925,7 @@ function startApp() {
     }));
 
     const payload = {
-      pathology_no: p.pathology_no,
+      pathology_no: targetNo,
       microscopic_desc: mkMicroscopicDesc.value.trim(),
       pathology_diag: mkPathologyDiag.value.trim(),
       selected_images: selectedImgs,
@@ -2740,40 +2939,55 @@ function startApp() {
     btnMkPrintReport.disabled = true;
     btnMkPrintReport.innerHTML = `<span>⏳ 正在保存并准备打印...</span>`;
 
-    try {
-      const data = await fetchJsonWithSafetyConfirm("/api/reports/print", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      });
-      if (data.success) {
-        makingState.selectedPatient = data.patient;
-        if (data.synced_forward && data.patient) {
-          await selectMakingPatient(data.patient, true, false);
-          mkSaveStatus.textContent = `已导入外部Word修改 (${new Date().toLocaleTimeString()})`;
-          mkSaveStatus.style.color = "var(--success)";
-          showToast(data.message, "success");
-          loadMakingPatients();
-          return;
-        }
-        mkSaveStatus.textContent = `已保存并打印 (${new Date().toLocaleTimeString()})`;
-        mkSaveStatus.style.color = "var(--success)";
-        loadMakingPatients();
+    const taskPromise = (async () => {
+      try {
+        const data = await fetchJsonWithSafetyConfirm("/api/reports/print", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        if (data.success) {
+          const stillSelected = makingState.selectedPatient && makingState.selectedPatient.pathology_no === targetNo;
+          if (stillSelected) {
+            makingState.selectedPatient = data.patient;
+            if (data.synced_forward && data.patient) {
+              await selectMakingPatient(data.patient, true, false);
+              mkSaveStatus.textContent = `已导入外部Word修改 (${new Date().toLocaleTimeString()})`;
+              mkSaveStatus.style.color = "var(--success)";
+              showToast(data.message, "success");
+              loadMakingPatients(false, false);
+              return data;
+            }
+            if (makingState.editVersion === snapVersion) {
+              makingState.hasUnsavedChanges = false;
+            }
+            mkSaveStatus.textContent = `已保存并打印 (${new Date().toLocaleTimeString()})`;
+            mkSaveStatus.style.color = "var(--success)";
+          }
+          loadMakingPatients(false, false);
 
-        if (data.direct_printed) {
-          showToast("报告已保存，已调用Word发送第1页至默认打印机！", "success");
+          if (data.direct_printed) {
+            showToast("报告已保存，已调用Word发送第1页至默认打印机！", "success");
+          } else {
+            alertError(data.message || "报告已保存，但调用Word打印失败，请检查Word及默认打印机");
+          }
+          return data;
         } else {
-          showToast(data.message || "调用Word打印失败，请检查Word及默认打印机", "error");
+          if (!data.cancelled) {
+            alertError("打印失败：\n\n" + (data.error || "未知错误"));
+          }
+          return data;
         }
-      } else {
-        showToast("打印失败: " + data.error, "error");
+      } catch (e) {
+        alertError("打印请求异常：" + e.message);
+        return { success: false, error: e.message };
+      } finally {
+        btnMkPrintReport.disabled = false;
+        btnMkPrintReport.innerHTML = `<span>🖨️ 一键打印第一页</span>`;
       }
-    } catch (e) {
-      showToast("打印请求异常: " + e.message, "error");
-    } finally {
-      btnMkPrintReport.disabled = false;
-      btnMkPrintReport.innerHTML = `<span>🖨️ 一键打印第一页</span>`;
-    }
+    })();
+
+    await registerInFlightSave(saveKey, snapVersion, "print", "making", taskPromise);
   });
 
   // Find clinical photo button (2.2)
@@ -2804,6 +3018,11 @@ function startApp() {
     btnEl.disabled = true;
     btnEl.innerHTML = `<span>⏳ 正在检索可归档报告...</span>`;
     try {
+      if (inFlightSaves.size > 0) {
+        btnEl.innerHTML = `<span>⏳ 等待保存任务完成...</span>`;
+        await Promise.allSettled(Array.from(inFlightSaves.values()).map(v => v.promise));
+        btnEl.innerHTML = `<span>⏳ 正在检索可归档报告...</span>`;
+      }
       const preRes = await fetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -2811,7 +3030,7 @@ function startApp() {
       });
       const preData = await preRes.json();
       if (!preData.success) {
-        showToast("检索可归档报告失败: " + (preData.error || "未知错误"), "error");
+        alertError("检索可归档报告失败：" + (preData.error || "未知错误"));
         return;
       }
       const cands = preData.candidates || [];
@@ -2831,18 +3050,18 @@ function startApp() {
       if (data.success) {
         showToast(data.message, data.failed_count ? "info" : "success");
       } else if (!data.cancelled) {
-        showToast(data.message || data.error || "批量归档失败", "error");
+        alertError(data.message || data.error || "批量归档失败");
       }
       if (data.failed && data.failed.length) {
         const failMsg = data.failed.map(f => `${f.pathology_no} (${f.name}): ${f.error}`).join("\n");
-        alert(`以下报告归档失败，请检查是否被Word占用：\n\n${failMsg}`);
+        alert(`⚠️ 以下报告归档失败，请检查文件状态或是否被 Word 占用：\n\n${failMsg}`);
       }
       if (makingState.selectedPatient && data.archived_nos && data.archived_nos.includes(makingState.selectedPatient.pathology_no)) {
         makingState.selectedPatient.archived = 1;
       }
-      await loadMakingPatients();
+      await loadMakingPatients(false, false);
     } catch (err) {
-      showToast("批量归档请求异常: " + err.message, "error");
+      alertError("批量归档请求异常：" + err.message);
     } finally {
       btnEl.disabled = false;
       btnEl.innerHTML = defaultBtnHtml;
@@ -2928,7 +3147,11 @@ function startApp() {
     selectedPatient: null,
     photos: [],
     slots: [],
-    reviewPhotoDir: ""
+    reviewPhotoDir: "",
+    hasUnsavedChanges: false,
+    editVersion: 0,
+    photoReqSeq: 0,
+    listReqSeq: 0
   };
 
   const reviewCountBadge = document.getElementById("review-count-badge");
@@ -2977,8 +3200,24 @@ function startApp() {
   const btnRevSaveOverwrite = document.getElementById("btn-rev-save-overwrite");
   const btnRevApprove = document.getElementById("btn-rev-approve");
 
+  function markReviewDirty() {
+    if (!reviewState.selectedPatient) return;
+    reviewState.hasUnsavedChanges = true;
+    reviewState.editVersion += 1;
+    revSaveStatus.textContent = "有未保存修改";
+    revSaveStatus.style.color = "var(--warning)";
+  }
+
+  [revReportDoc, revReviewDoc, revReportDate, revMicroscopicDesc, revPathologyDiag].forEach(el => {
+    if (el) {
+      el.addEventListener("input", markReviewDirty);
+      el.addEventListener("change", markReviewDirty);
+    }
+  });
+
   // Load review patients
-  async function loadReviewPatients(reloadSelectedPhotos = false) {
+  async function loadReviewPatients(reloadSelectedPhotos = false, syncEditor = reloadSelectedPhotos) {
+    const reqSeq = ++reviewState.listReqSeq;
     try {
       const statusFilter = reviewFilterStatus ? reviewFilterStatus.value : "pending_all";
       const params = new URLSearchParams();
@@ -2993,10 +3232,13 @@ function startApp() {
       if (reviewFilterKeyword && reviewFilterKeyword.value.trim()) {
         params.set("keyword", reviewFilterKeyword.value.trim());
       }
-      reviewPatientList.innerHTML = `<div class="patient-list-empty">正在加载待审核数据...</div>`;
+      if (!reviewState.patients.length || syncEditor) {
+        reviewPatientList.innerHTML = `<div class="patient-list-empty">正在加载待审核数据...</div>`;
+      }
 
       const res = await fetch(`/api/reviews/list?${params.toString()}`);
       const data = await res.json();
+      if (reqSeq !== reviewState.listReqSeq) return;
 
       if (data.success) {
         const list = data.patients || [];
@@ -3007,14 +3249,20 @@ function startApp() {
         if (reviewState.selectedPatient) {
           const found = list.find(p => p.pathology_no === reviewState.selectedPatient.pathology_no);
           if (found) {
-            selectReviewPatient(found, reloadSelectedPhotos);
+            if (syncEditor && !reviewState.hasUnsavedChanges) {
+              selectReviewPatient(found, reloadSelectedPhotos, false);
+            } else {
+              reviewState.selectedPatient = found;
+            }
           }
         }
       } else {
         reviewPatientList.innerHTML = `<div class="patient-list-empty" style="color: var(--danger);">${data.error}</div>`;
       }
     } catch (e) {
-      reviewPatientList.innerHTML = `<div class="patient-list-empty" style="color: var(--danger);">加载失败: ${e.message}</div>`;
+      if (reqSeq === reviewState.listReqSeq) {
+        reviewPatientList.innerHTML = `<div class="patient-list-empty" style="color: var(--danger);">加载失败: ${e.message}</div>`;
+      }
     }
   }
 
@@ -3068,6 +3316,8 @@ function startApp() {
       }
     }
     reviewState.selectedPatient = effPatient;
+    reviewState.hasUnsavedChanges = false;
+    reviewState.editVersion += 1;
     reviewEmptyHint.style.display = "none";
     reviewEditorPanel.style.display = "flex";
 
@@ -3121,9 +3371,14 @@ function startApp() {
   }
 
   async function fetchReviewPhotosAndSlots(patient) {
+    const reqSeq = ++reviewState.photoReqSeq;
+    const targetNo = patient.pathology_no;
     try {
       const res = await fetch(`/api/reviews/${encodeURIComponent(patient.pathology_no)}/photos`);
       const data = await res.json();
+      if (reqSeq !== reviewState.photoReqSeq || !reviewState.selectedPatient || reviewState.selectedPatient.pathology_no !== targetNo) {
+        return;
+      }
       if (data.success) {
         reviewState.photos = data.photos || [];
         reviewState.reviewPhotoDir = data.photo_dir || patient.review_photo_dir || patient.photo_dir || "";
@@ -3183,7 +3438,9 @@ function startApp() {
         renderReviewSlots();
       }
     } catch (e) {
-      showToast("读取审核图片失败: " + e.message, "error");
+      if (reqSeq === reviewState.photoReqSeq) {
+        alertError("读取审核图片失败: " + e.message);
+      }
     }
   }
 
@@ -3219,9 +3476,13 @@ function startApp() {
         </div>
       `;
 
-      card.querySelector(".slot-site-input").addEventListener("input", e => s.site = e.target.value);
+      card.querySelector(".slot-site-input").addEventListener("input", e => {
+        s.site = e.target.value;
+        markReviewDirty();
+      });
       card.querySelector(".slot-photo-select").addEventListener("change", e => {
         s.photo = reviewState.photos.find(p => p.path === e.target.value) || null;
+        markReviewDirty();
         renderReviewSlots();
       });
 
@@ -3237,6 +3498,7 @@ function startApp() {
           if (reviewState.slots.length > 1) {
             reviewState.slots.splice(idx, 1);
             reviewState.slots.forEach((item, i) => item.slot = i + 1);
+            markReviewDirty();
             renderReviewSlots();
           }
         });
@@ -3248,8 +3510,9 @@ function startApp() {
 
   btnRevAddSlot.addEventListener("click", () => {
     const next = reviewState.slots.length + 1;
-    if (next > 9) return showToast("最多支持 9 张插槽", "error");
+    if (next > 9) return alertError("最多支持 9 张插槽");
     reviewState.slots.push({ slot: next, site: "", photo: null });
+    markReviewDirty();
     renderReviewSlots();
   });
 
@@ -3258,13 +3521,21 @@ function startApp() {
       const matched = reviewState.photos.find(ph => (ph.indices && ph.indices.includes(String(s.slot))) || ph.index_num === s.slot);
       if (matched) s.photo = matched;
     });
+    markReviewDirty();
     renderReviewSlots();
     showToast("已按照图片编号完成一键自动排版！", "success");
   });
 
-  btnRevRefreshPhotos.addEventListener("click", () => {
-    if (reviewState.selectedPatient) {
-      fetchReviewPhotosAndSlots(reviewState.selectedPatient);
+  btnRevRefreshPhotos.addEventListener("click", async () => {
+    if (!reviewState.selectedPatient) return;
+    const targetNo = reviewState.selectedPatient.pathology_no;
+    const prevSlotsSig = JSON.stringify(reviewState.slots.map(s => [s.slot, s.site || "", s.photo ? s.photo.path : null]));
+    await fetchReviewPhotosAndSlots(reviewState.selectedPatient);
+    if (reviewState.selectedPatient && reviewState.selectedPatient.pathology_no === targetNo) {
+      const nextSlotsSig = JSON.stringify(reviewState.slots.map(s => [s.slot, s.site || "", s.photo ? s.photo.path : null]));
+      if (nextSlotsSig !== prevSlotsSig) {
+        markReviewDirty();
+      }
     }
   });
 
@@ -3291,102 +3562,180 @@ function startApp() {
     };
   }
 
-  function applyReviewSaveResponseToUi(data, statusPrefix = "已同步草稿") {
-    reviewState.selectedPatient = data.patient;
-    if (data.patient && data.patient.review_photo_dir) {
-      reviewState.reviewPhotoDir = data.patient.review_photo_dir;
-      if (revPhotoPathBox && revPhotoPathText) {
-        revPhotoPathBox.style.display = "flex";
-        revPhotoPathText.textContent = reviewState.reviewPhotoDir;
-        revPhotoPathText.title = reviewState.reviewPhotoDir;
+  function applyReviewSaveResponseToUi(data, statusPrefix = "已同步草稿", targetNo = "", snapVersion = null) {
+    const stillSelected = !targetNo || (reviewState.selectedPatient && reviewState.selectedPatient.pathology_no === targetNo);
+    if (stillSelected) {
+      reviewState.selectedPatient = data.patient;
+      if (snapVersion === null || reviewState.editVersion === snapVersion) {
+        reviewState.hasUnsavedChanges = false;
+      }
+      if (data.patient && data.patient.review_photo_dir) {
+        reviewState.reviewPhotoDir = data.patient.review_photo_dir;
+        if (revPhotoPathBox && revPhotoPathText) {
+          revPhotoPathBox.style.display = "flex";
+          revPhotoPathText.textContent = reviewState.reviewPhotoDir;
+          revPhotoPathText.title = reviewState.reviewPhotoDir;
+        }
+      }
+      if (data.patient && data.patient.archived === 2) {
+        revSaveStatus.textContent = `${statusPrefix}，请至【报告制作】重新归档 (${new Date().toLocaleTimeString()})`;
+        revSaveStatus.style.color = "var(--warning)";
+      } else {
+        revSaveStatus.textContent = `${statusPrefix} (${new Date().toLocaleTimeString()})`;
+        revSaveStatus.style.color = "var(--success)";
       }
     }
-    if (data.patient && data.patient.archived === 2) {
-      revSaveStatus.textContent = `${statusPrefix}，请至【报告制作】重新归档 (${new Date().toLocaleTimeString()})`;
-      revSaveStatus.style.color = "var(--warning)";
-    } else {
-      revSaveStatus.textContent = `${statusPrefix} (${new Date().toLocaleTimeString()})`;
-      revSaveStatus.style.color = "var(--success)";
-    }
-    loadReviewPatients(false);
+    loadReviewPatients(false, false);
   }
 
   // Save and overwrite across output, patient archive, and special archives (2.9)
   btnRevSaveOverwrite.addEventListener("click", async () => {
     if (!reviewState.selectedPatient) return;
-    const payload = buildReviewSavePayload(reviewState.selectedPatient);
+    const p = reviewState.selectedPatient;
+    const targetNo = p.pathology_no;
+    const saveKey = "normal:" + targetNo;
+    const snapVersion = reviewState.editVersion;
+    const payload = buildReviewSavePayload(p);
 
     btnRevSaveOverwrite.disabled = true;
     btnRevSaveOverwrite.innerHTML = `<span>⏳ 保存并同步覆盖中...</span>`;
 
-    try {
-      const data = await fetchJsonWithSafetyConfirm("/api/reviews/save", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      });
+    const taskPromise = (async () => {
+      try {
+        const data = await fetchJsonWithSafetyConfirm("/api/reviews/save", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
 
-      if (data.success) {
-        showToast(data.message || "审核内容已保存，并已同步两份草稿文件！", "success");
-        if (data.synced_forward && data.patient) {
-          await selectReviewPatient(data.patient, true, false);
+        if (data.success) {
+          showToast(data.message || "审核内容已保存，并已同步两份草稿文件！", "success");
+          if (data.synced_forward && data.patient && reviewState.selectedPatient && reviewState.selectedPatient.pathology_no === targetNo) {
+            await selectReviewPatient(data.patient, true, false);
+          }
+          applyReviewSaveResponseToUi(data, data.synced_forward ? "已导入外部修改" : "已同步草稿", targetNo, data.synced_forward ? null : snapVersion);
+          return data;
+        } else {
+          if (!data.cancelled) {
+            alertError("保存失败：\n\n" + (data.error || "未知错误"));
+          }
+          return data;
         }
-        applyReviewSaveResponseToUi(data, data.synced_forward ? "已导入外部修改" : "已同步草稿");
-      } else {
-        showToast("保存失败: " + data.error, "error");
+      } catch (e) {
+        alertError("保存异常：" + e.message);
+        return { success: false, error: e.message };
+      } finally {
+        btnRevSaveOverwrite.disabled = false;
+        btnRevSaveOverwrite.innerHTML = `<span>💾 保存修改并同步草稿</span>`;
       }
-    } catch (e) {
-      showToast("保存异常: " + e.message, "error");
-    } finally {
-      btnRevSaveOverwrite.disabled = false;
-      btnRevSaveOverwrite.innerHTML = `<span>💾 保存修改并同步草稿</span>`;
-    }
+    })();
+
+    await registerInFlightSave(saveKey, snapVersion, "review_save", "review", taskPromise);
   });
 
   // Save and print Page 1 only in Review Workspace (same workflow as Report Making)
   if (btnRevPrintReport) {
     btnRevPrintReport.addEventListener("click", async () => {
       if (!reviewState.selectedPatient) return;
-      const payload = buildReviewSavePayload(reviewState.selectedPatient);
+      const p = reviewState.selectedPatient;
+      const targetNo = p.pathology_no;
+      const saveKey = "normal:" + targetNo;
+      const snapVersion = reviewState.editVersion;
+      const payload = buildReviewSavePayload(p);
 
       btnRevPrintReport.disabled = true;
       btnRevPrintReport.innerHTML = `<span>⏳ 正在保存并准备打印...</span>`;
 
-      try {
-        const data = await fetchJsonWithSafetyConfirm("/api/reviews/print", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload)
-        });
-        if (data.success) {
-          if (data.synced_forward && data.patient) {
-            await selectReviewPatient(data.patient, true, false);
-            applyReviewSaveResponseToUi(data, "已导入外部修改");
-            showToast(data.message, "success");
-            return;
-          }
-          applyReviewSaveResponseToUi(data, "已保存并打印");
-          if (data.direct_printed) {
-            showToast("审核报告已保存，已调用Word发送第1页至默认打印机！", "success");
+      const taskPromise = (async () => {
+        try {
+          const data = await fetchJsonWithSafetyConfirm("/api/reviews/print", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload)
+          });
+          if (data.success) {
+            if (data.synced_forward && data.patient && reviewState.selectedPatient && reviewState.selectedPatient.pathology_no === targetNo) {
+              await selectReviewPatient(data.patient, true, false);
+              applyReviewSaveResponseToUi(data, "已导入外部修改", targetNo, null);
+              showToast(data.message, "success");
+              return data;
+            }
+            applyReviewSaveResponseToUi(data, "已保存并打印", targetNo, snapVersion);
+            if (data.direct_printed) {
+              showToast("审核报告已保存，已调用Word发送第1页至默认打印机！", "success");
+            } else {
+              alertError(data.message || "审核报告已保存，但调用Word打印失败，请检查Word及默认打印机");
+            }
+            return data;
           } else {
-            showToast(data.message || "调用Word打印失败，请检查Word及默认打印机", "error");
+            if (!data.cancelled) {
+              alertError("打印失败：\n\n" + (data.error || "未知错误"));
+            }
+            return data;
           }
-        } else {
-          showToast("打印失败: " + data.error, "error");
+        } catch (e) {
+          alertError("打印请求异常：" + e.message);
+          return { success: false, error: e.message };
+        } finally {
+          btnRevPrintReport.disabled = false;
+          btnRevPrintReport.innerHTML = `<span>🖨️ 一键打印第一页</span>`;
         }
-      } catch (e) {
-        showToast("打印请求异常: " + e.message, "error");
-      } finally {
-        btnRevPrintReport.disabled = false;
-        btnRevPrintReport.innerHTML = `<span>🖨️ 一键打印第一页</span>`;
-      }
+      })();
+
+      await registerInFlightSave(saveKey, snapVersion, "review_print", "review", taskPromise);
     });
   }
 
-  // Approve patient review (2.9 & 1.1 auto-archive confirmation)
+  // Approve patient review (2.9 & 1.1 auto-archive confirmation — C1 + B2)
   btnRevApprove.addEventListener("click", async () => {
     if (!reviewState.selectedPatient) return;
-    const p = reviewState.selectedPatient;
+    let p = reviewState.selectedPatient;
+    const targetNo = p.pathology_no;
+    const saveKey = "normal:" + targetNo;
+
+    // C1: Wait silently if review save/print is currently in flight
+    const pendingSave = inFlightSaves.get(saveKey);
+    if (pendingSave) {
+      const editedAfterSnap = reviewState.hasUnsavedChanges && (
+        pendingSave.source !== "review" || reviewState.editVersion > pendingSave.snapVersion
+      );
+      if (editedAfterSnap) {
+        alert("⚠️ 检测到您在保存过程中又修改了审核内容！\n\n请等待当前保存完成后，重新点击【保存修改并同步草稿】，再点击【完成审核】。");
+        return;
+      }
+      btnRevApprove.disabled = true;
+      btnRevApprove.innerHTML = `<span>⏳ 等待保存完成...</span>`;
+      let saveRes;
+      try {
+        saveRes = await pendingSave.promise;
+      } finally {
+        btnRevApprove.disabled = false;
+        btnRevApprove.innerHTML = `<span>✅ 完成审核 (2.9)</span>`;
+      }
+      if (!saveRes || !saveRes.success) {
+        if (!saveRes || !saveRes.cancelled) {
+          alertError("前序保存未成功，已自动取消完成审核！请先解决保存错误后重试。");
+        }
+        return;
+      }
+      if (saveRes.synced_forward) {
+        alert("ℹ️ 已优先导入外部 Word 的最新修改内容。\n\n请核对当前审核内容无误后，再点击【完成审核】！");
+        return;
+      }
+      if (saveRes.patient) {
+        p = saveRes.patient;
+        if (reviewState.selectedPatient && reviewState.selectedPatient.pathology_no === targetNo) {
+          reviewState.selectedPatient = p;
+        }
+      }
+      if (reviewState.selectedPatient && reviewState.selectedPatient.pathology_no === targetNo && reviewState.hasUnsavedChanges) {
+        alert("⚠️ 【存在未保存的修改】\n\n请先点击【保存修改并同步草稿】，再点击【完成审核】！");
+        return;
+      }
+    } else if (reviewState.hasUnsavedChanges) {
+      alert("⚠️ 【存在未保存的修改】\n\n当前审核页面有尚未保存的改动，请先点击【保存修改并同步草稿】，再点击【完成审核】！");
+      return;
+    }
 
     btnRevApprove.disabled = true;
     btnRevApprove.innerHTML = `<span>⏳ 提交审核状态...</span>`;
@@ -3400,8 +3749,11 @@ function startApp() {
       const data = await res.json();
 
       if (data.success) {
-        reviewState.selectedPatient = data.patient;
-        revBadgeStatus.textContent = (data.patient && data.patient.review_status) || "完成审核";
+        const stillSelectedApprove = !!(reviewState.selectedPatient && reviewState.selectedPatient.pathology_no === targetNo);
+        if (stillSelectedApprove) {
+          reviewState.selectedPatient = data.patient;
+          revBadgeStatus.textContent = (data.patient && data.patient.review_status) || "完成审核";
+        }
 
         const wantAutoArchive = confirm(
           `患者 [${p.name}] (病理号: ${p.pathology_no}) 已完成审核！\n\n` +
@@ -3417,34 +3769,42 @@ function startApp() {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ pathology_no: p.pathology_no, source: "review" })
           });
+          const stillSelectedAfter = !!(reviewState.selectedPatient && reviewState.selectedPatient.pathology_no === targetNo);
           if (archData.success) {
-            if (archData.patient) {
+            if (archData.patient && stillSelectedAfter) {
               reviewState.selectedPatient = archData.patient;
             }
-            revSaveStatus.textContent = `已完成审核并自动归档 (${new Date().toLocaleTimeString()})`;
-            revSaveStatus.style.color = "var(--success)";
+            if (stillSelectedAfter) {
+              revSaveStatus.textContent = `已完成审核并自动归档 (${new Date().toLocaleTimeString()})`;
+              revSaveStatus.style.color = "var(--success)";
+            }
             showToast(archData.message || "已完成审核并自动归档！", "success");
           } else if (archData.cancelled) {
-            revSaveStatus.textContent = "已完成审核（需重新归档）";
-            revSaveStatus.style.color = "var(--warning)";
+            if (stillSelectedAfter) {
+              revSaveStatus.textContent = "已完成审核（需重新归档）";
+              revSaveStatus.style.color = "var(--warning)";
+            }
             showToast("已取消自动归档，患者已标注为【需重新归档】", "info");
           } else {
-            revSaveStatus.textContent = "已完成审核（自动归档失败，需重新归档）";
-            revSaveStatus.style.color = "var(--warning)";
-            alert("自动归档失败: " + (archData.error || "未知错误"));
-            showToast("自动归档失败: " + (archData.error || "未知错误"), "error");
+            if (stillSelectedAfter) {
+              revSaveStatus.textContent = "已完成审核（自动归档失败，需重新归档）";
+              revSaveStatus.style.color = "var(--warning)";
+            }
+            alertError("自动归档失败：\n\n" + (archData.error || "未知错误"));
           }
         } else {
-          revSaveStatus.textContent = "已完成审核（需重新归档）";
-          revSaveStatus.style.color = "var(--warning)";
+          if (reviewState.selectedPatient && reviewState.selectedPatient.pathology_no === targetNo) {
+            revSaveStatus.textContent = "已完成审核（需重新归档）";
+            revSaveStatus.style.color = "var(--warning)";
+          }
           showToast("已完成审核，已标注为【需重新归档】", "info");
         }
-        loadReviewPatients();
+        loadReviewPatients(false, false);
       } else {
-        showToast("审核失败: " + data.error, "error");
+        alertError("审核失败：\n\n" + (data.error || "未知错误"));
       }
     } catch (e) {
-      showToast("审核异常: " + e.message, "error");
+      alertError("审核异常：" + e.message);
     } finally {
       btnRevApprove.disabled = false;
       btnRevApprove.innerHTML = `<span>✅ 完成审核 (2.9)</span>`;
@@ -3529,7 +3889,10 @@ function startApp() {
     selectedPatient: null,
     photos: [],
     slots: [],
-    hasUnsavedChanges: false
+    hasUnsavedChanges: false,
+    editVersion: 0,
+    photoReqSeq: 0,
+    listReqSeq: 0
   };
 
   const ihcCountBadge = document.getElementById("ihc-count-badge");
@@ -3595,6 +3958,7 @@ function startApp() {
   function markIhcDirty() {
     if (!ihcState.selectedPatient || !(ihcState.selectedPatient.ihc_report && ihcState.selectedPatient.ihc_report.ihc_created)) return;
     ihcState.hasUnsavedChanges = true;
+    ihcState.editVersion += 1;
     ihcSaveStatus.textContent = "有未保存修改";
     ihcSaveStatus.style.color = "var(--warning)";
   }
@@ -3620,7 +3984,8 @@ function startApp() {
     });
   }
 
-  async function loadIhcPatients() {
+  async function loadIhcPatients(reloadSelectedPhotos = false, syncEditor = reloadSelectedPhotos) {
+    const reqSeq = ++ihcState.listReqSeq;
     try {
       const statusFilter = ihcFilterStatus ? ihcFilterStatus.value : "not_created";
       const params = new URLSearchParams();
@@ -3634,10 +3999,13 @@ function startApp() {
       if (ihcFilterKeyword && ihcFilterKeyword.value.trim()) {
         params.set("keyword", ihcFilterKeyword.value.trim());
       }
-      ihcPatientList.innerHTML = `<div class="patient-list-empty">正在加载免疫组化数据...</div>`;
+      if (!ihcState.patients.length || syncEditor) {
+        ihcPatientList.innerHTML = `<div class="patient-list-empty">正在加载免疫组化数据...</div>`;
+      }
 
       const res = await fetch(`/api/ihc/list?${params.toString()}`);
       const data = await res.json();
+      if (reqSeq !== ihcState.listReqSeq) return;
 
       if (data.success) {
         const list = data.patients || [];
@@ -3648,14 +4016,20 @@ function startApp() {
         if (ihcState.selectedPatient) {
           const found = list.find(p => p.pathology_no === ihcState.selectedPatient.pathology_no);
           if (found) {
-            selectIhcPatient(found, false);
+            if (syncEditor && !ihcState.hasUnsavedChanges) {
+              selectIhcPatient(found, reloadSelectedPhotos, false);
+            } else {
+              ihcState.selectedPatient = found;
+            }
           }
         }
       } else {
         ihcPatientList.innerHTML = `<div class="patient-list-empty" style="color: var(--danger);">${data.error}</div>`;
       }
     } catch (e) {
-      ihcPatientList.innerHTML = `<div class="patient-list-empty" style="color: var(--danger);">加载失败: ${e.message}</div>`;
+      if (reqSeq === ihcState.listReqSeq) {
+        ihcPatientList.innerHTML = `<div class="patient-list-empty" style="color: var(--danger);">加载失败: ${e.message}</div>`;
+      }
     }
   }
 
@@ -3727,6 +4101,7 @@ function startApp() {
     }
     ihcState.selectedPatient = effPatient;
     ihcState.hasUnsavedChanges = false;
+    ihcState.editVersion += 1;
     ihcEmptyHint.style.display = "none";
     ihcEditorPanel.style.display = "flex";
 
@@ -3811,17 +4186,22 @@ function startApp() {
     setIhcEditorEnabled(true);
 
     if (reloadPhotos) {
-      await fetchIhcPhotosAndSlots(patient);
+      await fetchIhcPhotosAndSlots(effPatient);
     }
   }
 
   async function fetchIhcPhotosAndSlots(patient) {
     const ihc = patient.ihc_report || {};
     if (!ihc.ihc_created) return;
+    const reqSeq = ++ihcState.photoReqSeq;
+    const targetNo = patient.pathology_no;
     try {
       ihcAvailablePhotosList.innerHTML = `<div class="photo-strip-empty">正在扫描免疫组化照片目录...</div>`;
-      const res = await fetch(`/api/ihc/${encodeURIComponent(patient.pathology_no)}/photos`);
+      const res = await fetch(`/api/ihc/${encodeURIComponent(targetNo)}/photos`);
       const data = await res.json();
+      if (reqSeq !== ihcState.photoReqSeq || !ihcState.selectedPatient || ihcState.selectedPatient.pathology_no !== targetNo) {
+        return;
+      }
       if (data.success) {
         ihcState.photos = data.photos || [];
         ihcAvailPhotosCount.textContent = ihcState.photos.length;
@@ -3862,7 +4242,9 @@ function startApp() {
         renderIhcSlots();
       }
     } catch (e) {
-      showToast("读取免疫组化照片失败: " + e.message, "error");
+      if (reqSeq === ihcState.photoReqSeq) {
+        alertError("读取免疫组化照片失败: " + e.message);
+      }
     }
   }
 
@@ -4007,6 +4389,7 @@ function startApp() {
     }
 
     btnIhcCreate.disabled = true;
+    if (btnIhcCreateInline) btnIhcCreateInline.disabled = true;
     try {
       const data = await fetchJsonWithSafetyConfirm("/api/ihc/create", {
         method: "POST",
@@ -4016,29 +4399,32 @@ function startApp() {
       if (data.success) {
         showToast(data.message, "success");
         ihcState.selectedPatient = data.patient;
-        await selectIhcPatient(data.patient, true);
-        loadIhcPatients();
-      } else {
-        alert(data.error || "创建免疫组化报告失败");
-        showToast(data.error || "创建失败", "error");
+        await selectIhcPatient(data.patient, true, false);
+        loadIhcPatients(false, false);
+      } else if (!data.cancelled) {
+        alertError(data.error || "创建免疫组化报告失败");
       }
     } catch (e) {
-      showToast("创建异常: " + e.message, "error");
+      alertError("创建免疫组化报告异常：" + e.message);
     } finally {
       btnIhcCreate.disabled = false;
+      if (btnIhcCreateInline) btnIhcCreateInline.disabled = false;
     }
   }
 
   async function handleSaveIhcReport() {
     if (!ihcState.selectedPatient) return false;
     const p = ihcState.selectedPatient;
+    const targetNo = p.pathology_no;
+    const saveKey = "ihc:" + targetNo;
+    const snapVersion = ihcState.editVersion;
     const selectedImgs = ihcState.slots.map(s => ({
       slot: s.slot,
       path: s.photo ? s.photo.path : null,
       site: (s.site || "").trim()
     }));
     const payload = {
-      pathology_no: p.pathology_no,
+      pathology_no: targetNo,
       report_doctor: ihcReportDoc.value.trim(),
       review_doctor: ihcReviewDoc.value.trim(),
       report_date: ihcReportDate.value.trim(),
@@ -4051,36 +4437,48 @@ function startApp() {
 
     btnIhcSave.disabled = true;
     btnIhcSave.innerHTML = `<span>⏳ 保存中...</span>`;
-    try {
-      const data = await fetchJsonWithSafetyConfirm("/api/ihc/save", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
-      });
-      if (data.success) {
-        showToast(data.message, "success");
-        ihcState.selectedPatient = data.patient;
-        if (data.synced_forward && data.patient) {
-          await selectIhcPatient(data.patient, true, false);
+
+    const taskPromise = (async () => {
+      try {
+        const data = await fetchJsonWithSafetyConfirm("/api/ihc/save", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        if (data.success) {
+          showToast(data.message, "success");
+          const stillSelected = ihcState.selectedPatient && ihcState.selectedPatient.pathology_no === targetNo;
+          if (stillSelected) {
+            ihcState.selectedPatient = data.patient;
+            if (data.synced_forward && data.patient) {
+              await selectIhcPatient(data.patient, true, false);
+            } else if (ihcState.editVersion === snapVersion) {
+              ihcState.hasUnsavedChanges = false;
+            }
+            ihcSaveStatus.textContent = data.synced_forward
+              ? `已导入外部Word修改 (${new Date().toLocaleTimeString()})`
+              : `已独立保存 (${new Date().toLocaleTimeString()})`;
+            ihcSaveStatus.style.color = "var(--success)";
+          }
+          loadIhcPatients(false, false);
+          return data;
+        } else {
+          if (!data.cancelled) {
+            alertError("保存免疫组化报告失败：\n\n" + (data.error || "未知错误"));
+          }
+          return data;
         }
-        ihcState.hasUnsavedChanges = false;
-        ihcSaveStatus.textContent = data.synced_forward
-          ? `已导入外部Word修改 (${new Date().toLocaleTimeString()})`
-          : `已独立保存 (${new Date().toLocaleTimeString()})`;
-        ihcSaveStatus.style.color = "var(--success)";
-        loadIhcPatients();
-        return true;
-      } else {
-        showToast("保存失败: " + data.error, "error");
-        return false;
+      } catch (e) {
+        alertError("保存免疫组化报告异常：" + e.message);
+        return { success: false, error: e.message };
+      } finally {
+        btnIhcSave.disabled = false;
+        btnIhcSave.innerHTML = `<span>💾 保存免疫组化报告</span>`;
       }
-    } catch (e) {
-      showToast("保存异常: " + e.message, "error");
-      return false;
-    } finally {
-      btnIhcSave.disabled = false;
-      btnIhcSave.innerHTML = `<span>💾 保存免疫组化报告</span>`;
-    }
+    })();
+
+    const res = await registerInFlightSave(saveKey, snapVersion, "ihc_save", "ihc", taskPromise);
+    return !!(res && res.success);
   }
 
   async function handleDeleteIhcReport() {
@@ -4107,16 +4505,15 @@ function startApp() {
         ihcState.hasUnsavedChanges = false;
         ihcEditorPanel.style.display = "none";
         ihcEmptyHint.style.display = "flex";
-        await loadIhcPatients();
-        if (makingState && makingState.patients) loadMakingPatients();
+        await loadIhcPatients(false, false);
+        if (makingState && makingState.patients) loadMakingPatients(false, false);
         loadOutputIhcPatients();
         loadOutputRegularPatients();
-      } else {
-        alert(data.error || "删除失败");
-        showToast(data.error || "删除失败", "error");
+      } else if (!data.cancelled) {
+        alertError(data.error || "删除免疫组化报告失败");
       }
     } catch (e) {
-      showToast("删除免疫组化报告异常: " + e.message, "error");
+      alertError("删除免疫组化报告异常：" + e.message);
     } finally {
       if (btnIhcDelete) btnIhcDelete.disabled = false;
     }
@@ -4149,14 +4546,23 @@ function startApp() {
 
   btnIhcRefreshPhotos.addEventListener("click", async () => {
     if (ihcState.selectedPatient) {
+      const targetNo = ihcState.selectedPatient.pathology_no;
+      const prevSlotsSig = JSON.stringify(ihcState.slots.map(s => [s.slot, s.site || "", s.photo ? s.photo.path : null]));
       await fetchIhcPhotosAndSlots(ihcState.selectedPatient);
+      if (ihcState.selectedPatient && ihcState.selectedPatient.pathology_no === targetNo) {
+        const nextSlotsSig = JSON.stringify(ihcState.slots.map(s => [s.slot, s.site || "", s.photo ? s.photo.path : null]));
+        const ihc = ihcState.selectedPatient.ihc_report || {};
+        if (ihc.ihc_saved && nextSlotsSig !== prevSlotsSig) {
+          markIhcDirty();
+        }
+      }
       showToast("已重新扫描复制后的免疫组化照片目录！", "success");
     }
   });
 
   btnIhcAddSlot.addEventListener("click", () => {
     const next = ihcState.slots.length + 1;
-    if (next > 9) return showToast("最多支持 9 张插槽", "error");
+    if (next > 9) return alertError("最多支持 9 张插槽");
     ihcState.slots.push({ slot: next, site: "", photo: null });
     markIhcDirty();
     renderIhcSlots();
@@ -4183,10 +4589,10 @@ function startApp() {
         markIhcDirty();
         showToast("已根据免疫组化照片命名重新合成病理诊断！", "success");
       } else {
-        showToast("未能从免疫组化照片命名中提取出有效诊断", "error");
+        alertError("未能从免疫组化照片命名中提取出有效诊断");
       }
     } catch (e) {
-      showToast("合成诊断失败: " + e.message, "error");
+      alertError("合成诊断失败: " + e.message);
     }
   });
 
@@ -4198,15 +4604,68 @@ function startApp() {
 
   btnIhcArchive.addEventListener("click", async () => {
     if (!ihcState.selectedPatient) return;
-    if (ihcState.hasUnsavedChanges) {
-      if (!confirm("当前免疫组化报告有尚未保存的修改，是否先保存后再归档？\n点击【确定】将先保存当前修改并归档；点击【取消】取消操作。")) {
+    let p = ihcState.selectedPatient;
+    const targetNo = p.pathology_no;
+    const saveKey = "ihc:" + targetNo;
+
+    // C1: Unified silent Save -> Archive queue (same behavior as Report Making)
+    const pendingSave = inFlightSaves.get(saveKey);
+    if (pendingSave) {
+      const editedAfterSnap = ihcState.hasUnsavedChanges && (
+        pendingSave.source !== "ihc" || ihcState.editVersion > pendingSave.snapVersion
+      );
+      if (editedAfterSnap) {
+        alert("⚠️ 检测到您在保存过程中又修改了免疫组化报告内容！\n\n请等待当前保存完成后，重新点击【保存免疫组化报告】，再点击【归档免疫组化报告】。");
         return;
       }
-      const savedOk = await handleSaveIhcReport();
-      if (!savedOk) return;
+      btnIhcArchive.disabled = true;
+      btnIhcArchive.innerHTML = `<span>⏳ 等待保存完成...</span>`;
+      let saveRes;
+      try {
+        saveRes = await pendingSave.promise;
+      } finally {
+        btnIhcArchive.disabled = false;
+        btnIhcArchive.innerHTML = `<span>📦 归档免疫组化报告</span>`;
+      }
+      if (!saveRes || !saveRes.success) {
+        if (!saveRes || !saveRes.cancelled) {
+          alertError("前序免疫组化保存未成功，已自动取消归档！请先解决保存错误后重试。");
+        }
+        return;
+      }
+      if (saveRes.synced_forward) {
+        alert("ℹ️ 已优先导入外部 Word 的最新修改内容。\n\n请核对免疫组化报告内容无误后，再点击【归档免疫组化报告】！");
+        return;
+      }
+      if (saveRes.patient) {
+        p = saveRes.patient;
+        if (ihcState.selectedPatient && ihcState.selectedPatient.pathology_no === targetNo) {
+          ihcState.selectedPatient = p;
+        }
+      } else if (ihcState.selectedPatient && ihcState.selectedPatient.pathology_no === targetNo) {
+        p = ihcState.selectedPatient;
+      }
+      if (ihcState.selectedPatient && ihcState.selectedPatient.pathology_no === targetNo && ihcState.hasUnsavedChanges) {
+        alert("⚠️ 【存在未保存的修改】\n\n请先点击【保存免疫组化报告】，再点击【归档免疫组化报告】！");
+        return;
+      }
+    } else {
+      // B2: Unified unsaved hard reject (same behavior as Report Making)
+      const ihc = p.ihc_report || {};
+      if (!ihc.ihc_created) {
+        alert("⚠️ 【无法归档】\n\n尚未创建免疫组化报告，请先创建并保存后再归档！");
+        return;
+      }
+      if (Number(ihc.ihc_saved || 0) !== 1) {
+        alert("⚠️ 【无法归档】\n\n该免疫组化报告已创建草稿但尚未保存！\n请先完成编辑并点击【保存免疫组化报告】，确认无误后再点击【归档免疫组化报告】。");
+        return;
+      }
+      if (ihcState.hasUnsavedChanges) {
+        alert("⚠️ 【存在未保存的修改】\n\n当前免疫组化报告有尚未保存的改动，为防止将旧版内容归档，请先点击【保存免疫组化报告】，再点击【归档免疫组化报告】！");
+        return;
+      }
     }
 
-    const p = ihcState.selectedPatient;
     btnIhcArchive.disabled = true;
     btnIhcArchive.innerHTML = `<span>⏳ 归档中...</span>`;
     try {
@@ -4217,16 +4676,17 @@ function startApp() {
       });
       if (data.success) {
         showToast(data.message, "success");
-        ihcState.selectedPatient = data.patient;
-        ihcSaveStatus.textContent = "免疫组化报告已归档";
-        ihcSaveStatus.style.color = "var(--success)";
-        loadIhcPatients();
-      } else {
-        alert("归档失败: " + data.error);
-        showToast("归档失败: " + data.error, "error");
+        if (ihcState.selectedPatient && ihcState.selectedPatient.pathology_no === targetNo && data.patient) {
+          ihcState.selectedPatient = data.patient;
+          ihcSaveStatus.textContent = "免疫组化报告已归档";
+          ihcSaveStatus.style.color = "var(--success)";
+        }
+        loadIhcPatients(false, false);
+      } else if (!data.cancelled) {
+        alertError("归档免疫组化报告失败：\n\n" + (data.error || "未知错误"));
       }
     } catch (e) {
-      showToast("归档异常: " + e.message, "error");
+      alertError("归档免疫组化报告异常：" + e.message);
     } finally {
       btnIhcArchive.disabled = false;
       btnIhcArchive.innerHTML = `<span>📦 归档免疫组化报告</span>`;
@@ -4280,7 +4740,7 @@ function startApp() {
   });
 
   btnRefreshIhc.addEventListener("click", () => {
-    loadIhcPatients();
+    loadIhcPatients(true);
   });
 
   // ==========================================================
@@ -4449,7 +4909,8 @@ function startApp() {
     regPatients: [],
     specPatients: [],
     ihcPatients: [],
-    defaultsInitialized: false
+    defaultsInitialized: false,
+    reqSeq: { regular: 0, special: 0, ihc: 0 }
   };
 
   const outputRegCountBadge = document.getElementById("output-reg-count-badge");
@@ -4581,6 +5042,7 @@ function startApp() {
   }
 
   async function loadOutputPatientsGroup(cfg) {
+    const reqSeq = ++outputState.reqSeq[cfg.type];
     try {
       initOutputDefaultFilters();
       cfg.listEl.innerHTML = `<div class="patient-list-empty">${cfg.loadingText}</div>`;
@@ -4599,6 +5061,7 @@ function startApp() {
 
       const res = await fetch(`/api/output/patients?${params.toString()}`);
       const data = await res.json();
+      if (reqSeq !== outputState.reqSeq[cfg.type]) return [];
       if (data.success) {
         const list = data.patients || [];
         if (cfg.type === "special") {
@@ -4720,7 +5183,7 @@ function startApp() {
             body: JSON.stringify({ path: reportPath })
           });
         } else {
-          showToast("未检测到报告文件路径", "error");
+          alertError("未检测到报告文件路径");
         }
       });
 
@@ -4736,10 +5199,10 @@ function startApp() {
           if (data.success) {
             showToast(data.message, "success");
           } else {
-            showToast("打开目录失败: " + data.error, "error");
+            alertError("打开目录失败: " + data.error);
           }
         } catch (err) {
-          showToast("打开异常: " + err.message, "error");
+          alertError("打开异常: " + err.message);
         }
       });
 
@@ -4762,13 +5225,13 @@ function startApp() {
             if (data.direct_printed) {
               showToast(`患者 [${p.name}] 报告第1页已调用Word发送至默认打印机！`, "success");
             } else {
-              showToast(data.message || "Word打印失败，请检查Word及默认打印机", "error");
+              alertError(data.message || "Word打印失败，请检查Word及默认打印机");
             }
           } else {
-            showToast("打印失败: " + data.error, "error");
+            alertError("打印失败：" + (data.error || "未知错误"));
           }
         } catch (err) {
-          showToast("打印请求异常: " + err.message, "error");
+          alertError("打印请求异常：" + err.message);
         } finally {
           btnPrint.disabled = false;
           btnPrint.innerHTML = `<span>🖨️ 打印第1页</span>`;
@@ -4776,13 +5239,18 @@ function startApp() {
       });
 
       // 5. Revoke Archive
-      card.querySelector(".btn-out-revoke-arch").addEventListener("click", async () => {
+      const btnRevokeArch = card.querySelector(".btn-out-revoke-arch");
+      btnRevokeArch.addEventListener("click", async () => {
+        if (btnRevokeArch.disabled) return;
         const confirmMsg = isIhc
           ? `确定要撤销患者 [${p.name}] (病理号: ${p.pathology_no}) 的免疫组化报告归档吗？\n撤销后将自动从“已归档报告”中移除该免疫组化报告文件（不会影响原报告和“特殊患者归档\\免疫组化”目录中的草稿）。`
           : `确定要撤销患者 [${p.name}] (病理号: ${p.pathology_no}) 的归档吗？\n撤销后将自动从“已归档报告”中移除该报告文件，并将其从本列表移出。`;
         if (!confirm(confirmMsg)) {
           return;
         }
+        const origHtml = btnRevokeArch.innerHTML;
+        btnRevokeArch.disabled = true;
+        btnRevokeArch.innerHTML = `<span>⏳ 处理中...</span>`;
         try {
           const data = await fetchJsonWithSafetyConfirm("/api/output/revoke_archive", {
             method: "POST",
@@ -4794,11 +5262,14 @@ function startApp() {
             if (isSpecial) loadOutputSpecialPatients();
             else if (isIhc) loadOutputIhcPatients();
             else loadOutputRegularPatients();
-          } else {
-            showToast("撤销归档失败: " + data.error, "error");
+          } else if (!data.cancelled) {
+            alertError("撤销归档失败：\n\n" + (data.error || "未知错误"));
           }
         } catch (err) {
-          showToast("操作异常: " + err.message, "error");
+          alertError("撤销归档异常：" + err.message);
+        } finally {
+          btnRevokeArch.disabled = false;
+          btnRevokeArch.innerHTML = origHtml;
         }
       });
 
@@ -4806,9 +5277,13 @@ function startApp() {
       const btnRevokeRev = card.querySelector(".btn-out-revoke-rev");
       if (isSpecial) {
         btnRevokeRev.addEventListener("click", async () => {
+          if (btnRevokeRev.disabled) return;
           if (!confirm(`确定要撤销患者 [${p.name}] (病理号: ${p.pathology_no}) 的“完成审核”状态吗？\n撤销后患者将返回报告审核工作区，并同步恢复特殊归档文件夹。`)) {
             return;
           }
+          const origHtml = btnRevokeRev.innerHTML;
+          btnRevokeRev.disabled = true;
+          btnRevokeRev.innerHTML = `<span>⏳ 处理中...</span>`;
           try {
             const data = await fetchJsonWithSafetyConfirm("/api/output/revoke_approval", {
               method: "POST",
@@ -4818,11 +5293,14 @@ function startApp() {
             if (data.success) {
               showToast(data.message, "success");
               loadOutputSpecialPatients();
-            } else {
-              showToast("撤销审核失败: " + data.error, "error");
+            } else if (!data.cancelled) {
+              alertError("撤销审核失败：\n\n" + (data.error || "未知错误"));
             }
           } catch (err) {
-            showToast("操作异常: " + err.message, "error");
+            alertError("撤销审核异常：" + err.message);
+          } finally {
+            btnRevokeRev.disabled = false;
+            btnRevokeRev.innerHTML = origHtml;
           }
         });
       }
@@ -4918,7 +5396,7 @@ function startApp() {
       const targetList = await loadOutputPatientsGroup(groupCfg);
 
       if (!targetList.length) {
-        showToast(emptyMsg, "error");
+        alertError(emptyMsg);
         return;
       }
       if (!confirm(`检测到当前筛选列表共有 ${targetList.length} 份${confirmLabel}，确定要全部调用Word打印（仅打印第1页）吗？`)) {
@@ -4935,10 +5413,10 @@ function startApp() {
       if (printData.success && printData.direct_printed) {
         showToast(printData.message, "success");
       } else {
-        showToast(printData.message || ("批量打印异常: " + (printData.error || "部分或全部打印失败")), "error");
+        alertError(printData.message || ("批量打印异常：" + (printData.error || "部分或全部打印失败")));
       }
     } catch (err) {
-      showToast("请求失败: " + err.message, "error");
+      alertError("批量打印请求失败：" + err.message);
     } finally {
       btnEl.disabled = false;
       btnEl.innerHTML = `<span>🖨️ 一键打印列表中的所有报告 (第1页)</span>`;
@@ -5109,7 +5587,7 @@ function startApp() {
   btnSigningGenerate.addEventListener("click", async () => {
     const selectedChks = signingCandidatesTbody.querySelectorAll(".signing-patient-select-chk:checked");
     if (!selectedChks.length) {
-      showToast("请至少勾选一位患者生成签名单", "error");
+      alertError("请至少勾选一位患者生成签名单");
       return;
     }
 
@@ -5145,11 +5623,11 @@ function startApp() {
 
         // Scroll into view on mobile/tablet
         signingResultCard.scrollIntoView({ behavior: "smooth" });
-      } else {
-        showToast("生成失败: " + data.error, "error");
+      } else if (!data.cancelled) {
+        alertError("生成签名单失败：" + (data.error || "未知错误"));
       }
     } catch (err) {
-      showToast("生成签名单请求异常: " + err.message, "error");
+      alertError("生成签名单请求异常：" + err.message);
     } finally {
       btnSigningGenerate.disabled = false;
       btnSigningGenerate.innerHTML = `<span>🚀 生成签名单 (Excel + Word)</span>`;
@@ -5191,8 +5669,12 @@ function startApp() {
 
   // Print Signing Sheet (Word)
   btnSigningPrintSheet.addEventListener("click", async () => {
+    if (btnSigningPrintSheet.disabled) return;
     const targetPath = signingState.generatedWordPath || signingState.generatedFilePath;
     if (!targetPath) return;
+    const origHtml = btnSigningPrintSheet.innerHTML;
+    btnSigningPrintSheet.disabled = true;
+    btnSigningPrintSheet.innerHTML = `<span>⏳ 正在打印签名单...</span>`;
     try {
       const res = await fetch("/api/signing/print", {
         method: "POST",
@@ -5207,13 +5689,16 @@ function startApp() {
         if (data.direct_printed) {
           showToast("Word签名单已直接发送至默认打印机！", "success");
         } else {
-          showToast(data.message || "调用Word打印签名单失败，请检查Word及默认打印机", "error");
+          alertError(data.message || "调用Word打印签名单失败，请检查Word及默认打印机");
         }
       } else {
-        showToast("打印失败: " + data.error, "error");
+        alertError("打印签名单失败：" + (data.error || "未知错误"));
       }
     } catch (err) {
-      showToast("打印异常: " + err.message, "error");
+      alertError("打印签名单异常：" + err.message);
+    } finally {
+      btnSigningPrintSheet.disabled = false;
+      btnSigningPrintSheet.innerHTML = origHtml;
     }
   });
 

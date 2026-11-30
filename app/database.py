@@ -651,7 +651,7 @@ def _format_cn_and_raw_date(date_raw=None):
     return now.strftime("%Y年%m月%d日"), now.strftime("%Y-%m-%d")
 
 
-def update_patient_status(db_path, pathology_no, review_status=None, archived=None):
+def update_patient_status(db_path, pathology_no, review_status=None, archived=None, archive_dir=None):
     """
     Manually update review status and/or archived status from management console.
     """
@@ -663,6 +663,12 @@ def update_patient_status(db_path, pathology_no, review_status=None, archived=No
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     new_rev = review_status if review_status is not None else existing.get("review_status", "未审核")
     new_arch = int(archived) if archived is not None else existing.get("archived", 0)
+    if archive_dir is not None:
+        new_arch_dir = str(archive_dir).strip()
+    elif new_arch == 0:
+        new_arch_dir = ""
+    else:
+        new_arch_dir = existing.get("archive_dir", "") or ""
 
     is_pending = 1 if "待审核" in new_rev else 0
     is_ihc = 1 if ("免疫组化" in new_rev or (new_rev == "完成审核" and existing.get("is_needs_ihc") == 1)) else 0
@@ -692,6 +698,7 @@ def update_patient_status(db_path, pathology_no, review_status=None, archived=No
             UPDATE patients SET
                 review_status = ?,
                 archived = ?,
+                archive_dir = ?,
                 is_pending_review = ?,
                 is_needs_ihc = ?,
                 is_needs_recut = ?,
@@ -700,7 +707,7 @@ def update_patient_status(db_path, pathology_no, review_status=None, archived=No
                 approved_from_status = ?,
                 updated_at = ?
             WHERE pathology_no = ?
-        """, (new_rev, new_arch, is_pending, is_ihc, is_recut, comp_cn, comp_raw, from_st, now_str, p_no))
+        """, (new_rev, new_arch, new_arch_dir, is_pending, is_ihc, is_recut, comp_cn, comp_raw, from_st, now_str, p_no))
         conn.commit()
     return get_patient(db_path, p_no)
 
@@ -1028,6 +1035,31 @@ def get_ihc_report(db_path, pathology_no):
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM ihc_reports WHERE pathology_no = ?", (p_no,))
         return ihc_row_to_dict(cursor.fetchone())
+
+
+def get_all_ihc_reports_map(db_path, pathology_nos=None):
+    """Batch-load ihc_reports rows into a {pathology_no: dict} map using a single SQLite query."""
+    if not db_path or not os.path.exists(db_path):
+        return {}
+    clean_nos = []
+    if pathology_nos is not None:
+        clean_nos = list(dict.fromkeys(str(n or "").strip().upper() for n in pathology_nos if str(n or "").strip()))
+        if not clean_nos:
+            return {}
+    with get_connection(db_path) as conn:
+        cursor = conn.cursor()
+        if clean_nos and len(clean_nos) <= 900:
+            placeholders = ",".join(["?"] * len(clean_nos))
+            cursor.execute(f"SELECT * FROM ihc_reports WHERE pathology_no IN ({placeholders})", clean_nos)
+        else:
+            cursor.execute("SELECT * FROM ihc_reports")
+        rows = cursor.fetchall()
+        out = {}
+        for r in rows:
+            d = ihc_row_to_dict(r)
+            if d and d.get("pathology_no"):
+                out[d["pathology_no"].strip().upper()] = d
+        return out
 
 
 def upsert_ihc_report(db_path, pathology_no, data, mode="create"):

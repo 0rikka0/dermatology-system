@@ -15,6 +15,7 @@ import mimetypes
 import socket
 import subprocess
 import traceback
+from contextlib import contextmanager
 from datetime import datetime
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 from socketserver import ThreadingMixIn
@@ -67,6 +68,8 @@ from app.path_manager import (
     _move_path_safe,
     _paths_same_entry,
     backup_before_overwrite,
+    atomic_copy2_with_backup,
+    build_work_dir_index,
     collect_patient_doc_paths,
     update_doc_sync_meta_entries,
     remap_doc_sync_meta_paths,
@@ -95,6 +98,7 @@ from app.database import (
     get_patients_for_review,
     get_patients_for_ihc,
     get_ihc_report,
+    get_all_ihc_reports_map,
     upsert_ihc_report,
     mark_ihc_archived,
     revoke_ihc_archive_db,
@@ -128,6 +132,44 @@ from app.signing_sheet_generator import (
     render_signing_sheet_html,
     compute_surgery_date_str
 )
+
+_PATIENT_LOCKS = {}
+_PATIENT_LOCKS_GUARD = threading.Lock()
+_PRINT_COM_LOCK = threading.Lock()
+
+
+@contextmanager
+def patient_write_lock(*pathology_nos):
+    """Serialize file & DB write operations per pathology_no (sorted multi-key acquisition avoids deadlocks)."""
+    keys = sorted({
+        str(no or "").strip().upper()
+        for no in pathology_nos
+        if str(no or "").strip()
+    })
+    if not keys:
+        yield
+        return
+    locks = []
+    with _PATIENT_LOCKS_GUARD:
+        for k in keys:
+            lk = _PATIENT_LOCKS.get(k)
+            if lk is None:
+                lk = threading.RLock()
+                _PATIENT_LOCKS[k] = lk
+            locks.append(lk)
+    acquired = []
+    try:
+        for lk in locks:
+            lk.acquire()
+            acquired.append(lk)
+        yield
+    finally:
+        for lk in reversed(acquired):
+            try:
+                lk.release()
+            except Exception:
+                pass
+
 
 def normalize_report_date(val):
     """Normalize a date string ('YYYY-MM-DD' or 'YYYY年M月D日') into (cn_str, raw_str)."""
@@ -208,7 +250,7 @@ def _build_ihc_preview_data(patient, ihc):
     return prev_data, doc_path or ""
 
 
-def _attach_review_photo_dir(work_dir, patient_dict):
+def _attach_review_photo_dir(work_dir, patient_dict, dir_cache=None):
     """Attach copied 特殊患者归档/(待审核|重切|完成审核)/.../病理照片 path info onto a patient dict."""
     if not patient_dict or not work_dir:
         return patient_dict
@@ -218,7 +260,8 @@ def _attach_review_photo_dir(work_dir, patient_dict):
         patient_dict.get("name", ""),
         review_status=patient_dict.get("review_status", ""),
         is_pending=patient_dict.get("is_pending_review"),
-        is_recut=patient_dict.get("is_needs_recut")
+        is_recut=patient_dict.get("is_needs_recut"),
+        dir_cache=dir_cache,
     )
     out = dict(patient_dict)
     out["review_photo_dir"] = info.get("photo_dir", "") if info else ""
@@ -298,9 +341,7 @@ def _write_report_docx_smart(
     )
     if can_preserve:
         if not _paths_same_entry(src_p, target_path):
-            os.makedirs(os.path.dirname(target_path), exist_ok=True)
-            backup_before_overwrite(target_path, lock_label="报告文件")
-            shutil.copy2(src_p, target_path)
+            atomic_copy2_with_backup(src_p, target_path, lock_label="报告文件")
         return update_docx_preserving_styles(
             target_path,
             data_for_doc,
@@ -347,15 +388,18 @@ def _refresh_ihc_sync_meta(work_dir, db_path, p_no, roles_to_refresh, base_meta=
     return update_ihc_doc_sync_meta(db_path, p_no, new_meta)
 
 
-def _attach_sync_flags(work_dir, db_path, patient_dict, ihc_data=None):
+def _attach_sync_flags(work_dir, db_path, patient_dict, ihc_data=None, dir_cache=None, ihc_map=None):
     """Attach external Word modification flags without blocking or spamming dialogs."""
     if not patient_dict or not work_dir:
         return patient_dict
     p_no = patient_dict.get("pathology_no", "")
     ihc_obj = ihc_data if ihc_data is not None else patient_dict.get("ihc_report")
-    if ihc_obj is None and db_path and p_no:
-        ihc_obj = get_ihc_report(db_path, p_no)
-    sync_res = inspect_patient_doc_sync(work_dir, patient_dict, ihc_data=ihc_obj)
+    if ihc_obj is None:
+        if ihc_map is not None:
+            ihc_obj = ihc_map.get(p_no)
+        elif db_path and p_no:
+            ihc_obj = get_ihc_report(db_path, p_no)
+    sync_res = inspect_patient_doc_sync(work_dir, patient_dict, ihc_data=ihc_obj, dir_cache=dir_cache)
     out = dict(patient_dict)
     out["external_modified"] = sync_res["external_modified"]
     out["ihc_external_modified"] = sync_res["ihc_external_modified"]
@@ -373,7 +417,17 @@ def _attach_sync_flags(work_dir, db_path, patient_dict, ihc_data=None):
 
 
 def _attach_sync_flags_list(work_dir, db_path, patients_list):
-    return [_attach_sync_flags(work_dir, db_path, p) for p in (patients_list or [])]
+    items = list(patients_list or [])
+    if not items:
+        return []
+    if len(items) == 1:
+        return [_attach_sync_flags(work_dir, db_path, items[0])]
+    dir_cache = build_work_dir_index(work_dir) if work_dir else None
+    ihc_map = get_all_ihc_reports_map(db_path, [p.get("pathology_no", "") for p in items]) if db_path else {}
+    return [
+        _attach_sync_flags(work_dir, db_path, p, dir_cache=dir_cache, ihc_map=ihc_map)
+        for p in items
+    ]
 
 
 def _check_external_conflict_payload(work_dir, db_path, patient, tier_groups, req_body=None, ihc_data=None):
@@ -562,27 +616,28 @@ try {
     env["DERM_PRINT_PATHS"] = json.dumps(valid_paths, ensure_ascii=False)
     env["DERM_PRINT_PAGE1"] = "1" if page1_only else "0"
     timeout_sec = max(25, 12 + 8 * len(valid_paths))
-    try:
-        res = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", ps_script],
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_sec
-        )
-        out_lines = [l.strip() for l in (res.stdout or "").splitlines() if l.strip().startswith("{")]
-        if out_lines:
-            parsed = json.loads(out_lines[-1])
-            printed = parsed.get("printed") or []
-            failed = parsed.get("failed") or []
-            err = parsed.get("error") or ""
-            return printed, failed, err
-        err_out = (res.stderr or res.stdout or "").strip()
-        return [], valid_paths, err_out or f"Word 打印进程退出码: {res.returncode}"
-    except Exception as e:
-        return [], valid_paths, str(e)
+    with _PRINT_COM_LOCK:
+        try:
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps_script],
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_sec
+            )
+            out_lines = [l.strip() for l in (res.stdout or "").splitlines() if l.strip().startswith("{")]
+            if out_lines:
+                parsed = json.loads(out_lines[-1])
+                printed = parsed.get("printed") or []
+                failed = parsed.get("failed") or []
+                err = parsed.get("error") or ""
+                return printed, failed, err
+            err_out = (res.stderr or res.stdout or "").strip()
+            return [], valid_paths, err_out or f"Word 打印进程退出码: {res.returncode}"
+        except Exception as e:
+            return [], valid_paths, str(e)
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WEB_DIR = os.path.join(BASE_DIR, "web")
@@ -1003,7 +1058,21 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
                 report_date=rep_date, submission_date=sub_date, keyword=kw,
                 status_filter=status_filter
             )
-            enriched = [_attach_sync_flags(work_dir, db_path, _attach_review_photo_dir(work_dir, p)) for p in patients]
+            if len(patients) > 1:
+                dir_cache = build_work_dir_index(work_dir) if work_dir else None
+                ihc_map = get_all_ihc_reports_map(db_path, [p.get("pathology_no", "") for p in patients]) if db_path else {}
+                enriched = [
+                    _attach_sync_flags(
+                        work_dir,
+                        db_path,
+                        _attach_review_photo_dir(work_dir, p, dir_cache=dir_cache),
+                        dir_cache=dir_cache,
+                        ihc_map=ihc_map,
+                    )
+                    for p in patients
+                ]
+            else:
+                enriched = [_attach_sync_flags(work_dir, db_path, _attach_review_photo_dir(work_dir, p)) for p in patients]
             self.send_json({"success": True, "patients": enriched, "count": len(enriched)})
             return
 
@@ -1297,6 +1366,15 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
         self.send_error_json("未知的GET API接口", status=404)
 
     def handle_api_post(self, path):
+        if path.startswith("/api/patients/") and path.endswith("/sync_from_docx"):
+            parts = path.strip("/").split("/")
+            if len(parts) == 4:
+                p_no = parts[2].strip().upper()
+                with patient_write_lock(p_no):
+                    return self._handle_api_post_impl(path)
+        return self._handle_api_post_impl(path)
+
+    def _handle_api_post_impl(self, path):
         cfg = load_config()
         work_dir = cfg.get("work_dir")
         db_path = get_database_path(work_dir) if work_dir else None
@@ -1365,33 +1443,34 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
                 self.send_error_json("患者姓名不能为空")
                 return
 
-            # Check duplicate primary key
-            existing = check_duplicate(db_path, pathology_no)
-            if existing:
-                self.send_error_json(f"病理号 [{pathology_no}] 已存在！对应患者：{existing['name']}", status=409)
-                return
+            # Check duplicate & create files + DB atomically per pathology_no
+            with patient_write_lock(pathology_no):
+                existing = check_duplicate(db_path, pathology_no)
+                if existing:
+                    self.send_error_json(f"病理号 [{pathology_no}] 已存在！对应患者：{existing['name']}", status=409)
+                    return
 
-            # Default doctors from settings if not explicitly passed
-            if not body.get("report_doctor"):
-                body["report_doctor"] = cfg.get("report_doctor", "张医生")
-            if not body.get("review_doctor"):
-                body["review_doctor"] = cfg.get("review_doctor", "李主任")
+                # Default doctors from settings if not explicitly passed
+                if not body.get("report_doctor"):
+                    body["report_doctor"] = cfg.get("report_doctor", "张医生")
+                if not body.get("review_doctor"):
+                    body["review_doctor"] = cfg.get("review_doctor", "李主任")
 
-            # 1.2.2 Create Photo folder
-            photo_dir = ensure_patient_photo_dir(work_dir, pathology_no, name)
-            body["photo_dir"] = photo_dir
+                # 1.2.2 Create Photo folder
+                photo_dir = ensure_patient_photo_dir(work_dir, pathology_no, name)
+                body["photo_dir"] = photo_dir
 
-            # 1.2.1 Generate Word Report file
-            word_path = get_patient_word_path(work_dir, pathology_no, name)
-            body["word_path"] = word_path
-            templates_dir = cfg.get("templates_dir")
+                # 1.2.1 Generate Word Report file
+                word_path = get_patient_word_path(work_dir, pathology_no, name)
+                body["word_path"] = word_path
+                templates_dir = cfg.get("templates_dir")
 
-            generate_report_file(templates_dir, word_path, body)
+                generate_report_file(templates_dir, word_path, body)
 
-            # 1.3 Insert to database
-            created_patient = insert_patient(db_path, body)
-            created_patient = _refresh_patient_sync_meta(work_dir, db_path, pathology_no, ["entry"])
-            created_patient = _attach_sync_flags(work_dir, db_path, created_patient)
+                # 1.3 Insert to database
+                created_patient = insert_patient(db_path, body)
+                created_patient = _refresh_patient_sync_meta(work_dir, db_path, pathology_no, ["entry"])
+                created_patient = _attach_sync_flags(work_dir, db_path, created_patient)
 
             self.send_json({
                 "success": True,
@@ -1471,98 +1550,99 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
                 return
 
             p_no = body.get("pathology_no", "").strip().upper()
-            patient = get_patient(db_path, p_no)
-            if not patient:
-                self.send_error_json(f"未找到病理号为 [{p_no}] 的患者", status=404)
-                return
+            with patient_write_lock(p_no):
+                patient = get_patient(db_path, p_no)
+                if not patient:
+                    self.send_error_json(f"未找到病理号为 [{p_no}] 的患者", status=404)
+                    return
 
-            conflict = _check_external_conflict_payload(work_dir, db_path, patient, ["draft", "entry"], req_body=body)
-            if conflict:
-                self.send_json(conflict, status=409)
-                return
+                conflict = _check_external_conflict_payload(work_dir, db_path, patient, ["draft", "entry"], req_body=body)
+                if conflict:
+                    self.send_json(conflict, status=409)
+                    return
 
-            path_diag = body.get("pathology_diag", "").strip()
-            micro_desc = body.get("microscopic_desc", "").strip()
-            selected_images = body.get("selected_images", [])
-            image_count = int(body.get("image_count") or patient.get("image_count", 1))
-            biopsy_sites = body.get("biopsy_sites") or patient.get("biopsy_sites", [])
+                path_diag = body.get("pathology_diag", "").strip()
+                micro_desc = body.get("microscopic_desc", "").strip()
+                selected_images = body.get("selected_images", [])
+                image_count = int(body.get("image_count") or patient.get("image_count", 1))
+                biopsy_sites = body.get("biopsy_sites") or patient.get("biopsy_sites", [])
 
-            # Format final output report path: 病理号_姓名_病理诊断.docx
-            final_report_path = get_final_report_path(work_dir, p_no, patient["name"], path_diag)
+                # Format final output report path: 病理号_姓名_病理诊断.docx
+                final_report_path = get_final_report_path(work_dir, p_no, patient["name"], path_diag)
 
-            data_for_doc = dict(patient)
-            data_for_doc.update({
-                "microscopic_desc": micro_desc,
-                "pathology_diag": path_diag,
-                "selected_images": selected_images,
-                "image_count": image_count,
-                "biopsy_sites": biopsy_sites,
-                "report_doctor": body.get("report_doctor") or patient.get("report_doctor") or cfg.get("report_doctor", "张医生"),
-                "review_doctor": body.get("review_doctor") or patient.get("review_doctor") or cfg.get("review_doctor", "李主任"),
-                "report_date": body.get("report_date") or patient.get("report_date")
-            })
-
-            templates_dir = cfg.get("templates_dir")
-            existing_out_doc = ""
-            if os.path.isfile(final_report_path):
-                existing_out_doc = final_report_path
-            elif patient.get("final_report_path") and os.path.isfile(patient.get("final_report_path")):
-                existing_out_doc = patient.get("final_report_path")
-            try:
-                _write_report_docx_smart(
-                    templates_dir,
-                    final_report_path,
-                    data_for_doc,
-                    existing_selected_images=patient.get("selected_images", []),
-                    new_selected_images=selected_images,
-                    existing_image_count=patient.get("image_count", 1),
-                    new_image_count=image_count,
-                    source_doc_path=existing_out_doc,
-                )
-                cleanup_stale_output_reports(work_dir, p_no, patient["name"], keep_path=final_report_path)
-            except PermissionError as pe:
-                self.send_error_json(str(pe), status=409)
-                return
-
-            # Update database
-            update_patient_report_making(db_path, p_no, {
-                "pathology_diag": path_diag,
-                "microscopic_desc": micro_desc,
-                "selected_images": selected_images,
-                "final_report_path": final_report_path,
-                "is_pending_review": 1 if body.get("is_pending_review") else 0,
-                "is_needs_ihc": 1 if body.get("is_needs_ihc") else 0,
-                "is_needs_recut": 1 if body.get("is_needs_recut") else 0,
-                "report_doctor": data_for_doc["report_doctor"],
-                "review_doctor": data_for_doc["review_doctor"]
-            })
-
-            # Sync image_count and biopsy_sites if modified
-            if image_count != patient["image_count"] or biopsy_sites != patient["biopsy_sites"]:
-                cur_after_making = get_patient(db_path, p_no) or patient
-                update_patient(db_path, p_no, {
-                    **cur_after_making,
+                data_for_doc = dict(patient)
+                data_for_doc.update({
+                    "microscopic_desc": micro_desc,
+                    "pathology_diag": path_diag,
+                    "selected_images": selected_images,
                     "image_count": image_count,
-                    "biopsy_sites": biopsy_sites
+                    "biopsy_sites": biopsy_sites,
+                    "report_doctor": body.get("report_doctor") or patient.get("report_doctor") or cfg.get("report_doctor", "张医生"),
+                    "review_doctor": body.get("review_doctor") or patient.get("review_doctor") or cfg.get("review_doctor", "李主任"),
+                    "report_date": body.get("report_date") or patient.get("report_date")
                 })
 
-            updated_p = get_patient(db_path, p_no)
-            # Synchronize special patient draft queue (待审核/重切) or 完成审核 draft, NO clinical photos copied
-            try:
-                if updated_p.get("review_status") == "完成审核" and not updated_p.get("is_pending_review") and not updated_p.get("is_needs_recut"):
-                    sync_updated_report_to_special_archives(work_dir, updated_p, final_report_path)
-                    save_res = {"success": True, "duplicate_clinical_photos": False}
-                else:
-                    save_res = save_special_draft_queue(work_dir, updated_p, final_report_path)
-            except PermissionError as pe:
-                self.send_error_json(str(pe), status=409)
-                return
+                templates_dir = cfg.get("templates_dir")
+                existing_out_doc = ""
+                if os.path.isfile(final_report_path):
+                    existing_out_doc = final_report_path
+                elif patient.get("final_report_path") and os.path.isfile(patient.get("final_report_path")):
+                    existing_out_doc = patient.get("final_report_path")
+                try:
+                    _write_report_docx_smart(
+                        templates_dir,
+                        final_report_path,
+                        data_for_doc,
+                        existing_selected_images=patient.get("selected_images", []),
+                        new_selected_images=selected_images,
+                        existing_image_count=patient.get("image_count", 1),
+                        new_image_count=image_count,
+                        source_doc_path=existing_out_doc,
+                    )
+                    cleanup_stale_output_reports(work_dir, p_no, patient["name"], keep_path=final_report_path)
+                except PermissionError as pe:
+                    self.send_error_json(str(pe), status=409)
+                    return
 
-            updated_p = _refresh_patient_sync_meta(
-                work_dir, db_path, p_no,
-                ["draft_output", "draft_pending", "draft_recut", "draft_approved"],
-            )
-            updated_p = _attach_sync_flags(work_dir, db_path, _attach_review_photo_dir(work_dir, updated_p))
+                # Update database
+                update_patient_report_making(db_path, p_no, {
+                    "pathology_diag": path_diag,
+                    "microscopic_desc": micro_desc,
+                    "selected_images": selected_images,
+                    "final_report_path": final_report_path,
+                    "is_pending_review": 1 if body.get("is_pending_review") else 0,
+                    "is_needs_ihc": 1 if body.get("is_needs_ihc") else 0,
+                    "is_needs_recut": 1 if body.get("is_needs_recut") else 0,
+                    "report_doctor": data_for_doc["report_doctor"],
+                    "review_doctor": data_for_doc["review_doctor"]
+                })
+
+                # Sync image_count and biopsy_sites if modified
+                if image_count != patient["image_count"] or biopsy_sites != patient["biopsy_sites"]:
+                    cur_after_making = get_patient(db_path, p_no) or patient
+                    update_patient(db_path, p_no, {
+                        **cur_after_making,
+                        "image_count": image_count,
+                        "biopsy_sites": biopsy_sites
+                    })
+
+                updated_p = get_patient(db_path, p_no)
+                # Synchronize special patient draft queue (待审核/重切) or 完成审核 draft, NO clinical photos copied
+                try:
+                    if updated_p.get("review_status") == "完成审核" and not updated_p.get("is_pending_review") and not updated_p.get("is_needs_recut"):
+                        sync_updated_report_to_special_archives(work_dir, updated_p, final_report_path)
+                    else:
+                        save_special_draft_queue(work_dir, updated_p, final_report_path)
+                except PermissionError as pe:
+                    self.send_error_json(str(pe), status=409)
+                    return
+
+                updated_p = _refresh_patient_sync_meta(
+                    work_dir, db_path, p_no,
+                    ["draft_output", "draft_pending", "draft_recut", "draft_approved"],
+                )
+                updated_p = _attach_sync_flags(work_dir, db_path, _attach_review_photo_dir(work_dir, updated_p))
+
             self.send_json({
                 "success": True,
                 "message": f"报告制作完成并已输出！文件: {os.path.basename(final_report_path)}",
@@ -1572,7 +1652,7 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
             })
             return
 
-        def _archive_single_patient(patient, source="maker", allow_word_fallback=True, req_body=None):
+        def _archive_single_patient(patient, source="maker", req_body=None):
             p_no = patient["pathology_no"]
             rev_st = str(patient.get("review_status", ""))
             is_approved = (rev_st == "完成审核")
@@ -1585,16 +1665,24 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
                     None,
                 )
 
+            report_file = str(patient.get("final_report_path") or "").strip()
+            if not report_file:
+                return (
+                    400,
+                    "该患者尚未保存成品报告，请先在【报告制作】点击【保存报告并输出】后再归档！",
+                    None,
+                )
+
             conflict = _check_external_conflict_payload(work_dir, db_path, patient, ["draft", "archive", "entry"], req_body=req_body)
             if conflict:
                 return 409, conflict, None
 
-            report_file = patient.get("final_report_path")
-            if allow_word_fallback and (not report_file or not os.path.exists(report_file)):
-                report_file = patient.get("word_path")
-
-            if not report_file or not os.path.exists(report_file):
-                return 400, "未找到该患者生成的Word报告，请先制作并保存报告", None
+            if not os.path.isfile(report_file):
+                return (
+                    400,
+                    f"未在【病理报告输出】中找到成品报告文件（{os.path.basename(report_file)}），已拒绝归档以防误归档空白报告！若曾手工重命名输出文件，请先重新保存或在综合查询中同步。",
+                    None,
+                )
 
             try:
                 extra_old = [patient.get("archive_dir")] if patient.get("archive_dir") else None
@@ -1626,18 +1714,19 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
 
             p_no = body.get("pathology_no", "").strip().upper()
             source = body.get("source", "maker")
-            patient = get_patient(db_path, p_no)
-            if not patient:
-                self.send_error_json(f"未找到病理号为 [{p_no}] 的患者", status=404)
-                return
+            with patient_write_lock(p_no):
+                patient = get_patient(db_path, p_no)
+                if not patient:
+                    self.send_error_json(f"未找到病理号为 [{p_no}] 的患者", status=404)
+                    return
 
-            st_code, err_msg, res_data = _archive_single_patient(patient, source=source, allow_word_fallback=True, req_body=body)
-            if st_code != 200:
-                if isinstance(err_msg, dict):
-                    self.send_json(err_msg, status=st_code)
-                else:
-                    self.send_error_json(err_msg, status=st_code)
-                return
+                st_code, err_msg, res_data = _archive_single_patient(patient, source=source, req_body=body)
+                if st_code != 200:
+                    if isinstance(err_msg, dict):
+                        self.send_json(err_msg, status=st_code)
+                    else:
+                        self.send_error_json(err_msg, status=st_code)
+                    return
 
             arch_res = res_data["arch_res"]
             updated_p = res_data["patient"]
@@ -1688,14 +1777,21 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
             archived_nos = []
             failed = []
             for p in candidates:
-                st_code, err_msg, _ = _archive_single_patient(p, source="maker", allow_word_fallback=False, req_body=body)
+                cand_no = p["pathology_no"]
+                with patient_write_lock(cand_no):
+                    fresh_p = get_patient(db_path, cand_no)
+                    if not fresh_p:
+                        continue
+                    if int(fresh_p.get("archived") or 0) == 1:
+                        continue
+                    st_code, err_msg, _ = _archive_single_patient(fresh_p, source="maker", req_body=body)
                 if st_code == 200:
-                    archived_nos.append(p["pathology_no"])
+                    archived_nos.append(cand_no)
                 else:
                     if isinstance(err_msg, dict):
                         fail_item = {
-                            "pathology_no": p["pathology_no"],
-                            "name": p.get("name", ""),
+                            "pathology_no": cand_no,
+                            "name": fresh_p.get("name", p.get("name", "")),
                             "error": err_msg.get("error", "归档冲突"),
                             "code": err_msg.get("code", ""),
                             "confirm_sync": bool(err_msg.get("confirm_sync")),
@@ -1703,8 +1799,8 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
                         }
                     else:
                         fail_item = {
-                            "pathology_no": p["pathology_no"],
-                            "name": p.get("name", ""),
+                            "pathology_no": cand_no,
+                            "name": fresh_p.get("name", p.get("name", "")),
                             "error": err_msg,
                         }
                     failed.append(fail_item)
@@ -1713,11 +1809,14 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
                 msg = success_msg_fn(len(archived_nos))
             elif archived_nos and failed:
                 msg = f"批量归档部分完成：成功 {len(archived_nos)} 份，失败 {len(failed)} 份"
-            else:
+            elif failed:
                 msg = f"批量归档失败（{len(failed)} 份未能归档）：{failed[0]['error']}"
+            else:
+                msg = empty_msg
 
+            all_already_archived = (not archived_nos and not failed)
             resp_payload = {
-                "success": len(archived_nos) > 0,
+                "success": len(archived_nos) > 0 or all_already_archived,
                 **extra,
                 "archived_count": len(archived_nos),
                 "failed_count": len(failed),
@@ -1732,7 +1831,7 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
                     "pathology_no": failed[0]["pathology_no"],
                     "modified_files": failed[0].get("modified_files", []),
                 })
-            self.send_json(resp_payload, status=200 if archived_nos else 409)
+            self.send_json(resp_payload, status=200 if (archived_nos or all_already_archived) else 409)
 
         # 8.1 Batch Archive Today's Saved-Unarchived Reports in Report Making
         if path == "/api/reports/batch_archive_today":
@@ -1904,7 +2003,9 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
                 self.send_error_json("系统尚未初始化工作目录")
                 return
 
-            st_code, err_msg, res_data = _save_review_report_internal(body)
+            p_no = body.get("pathology_no", "").strip().upper()
+            with patient_write_lock(p_no):
+                st_code, err_msg, res_data = _save_review_report_internal(body)
             if st_code != 200:
                 if isinstance(err_msg, dict):
                     self.send_json(err_msg, status=st_code)
@@ -1930,7 +2031,9 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
                 self.send_error_json("系统尚未初始化工作目录")
                 return
 
-            st_code, err_msg, res_data = _save_review_report_internal(body)
+            p_no = body.get("pathology_no", "").strip().upper()
+            with patient_write_lock(p_no):
+                st_code, err_msg, res_data = _save_review_report_internal(body)
             if st_code != 200:
                 if isinstance(err_msg, dict):
                     self.send_json(err_msg, status=st_code)
@@ -1942,6 +2045,8 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
             updated_p = res_data["patient"]
             printed, failed, print_err = print_word_documents([final_report_path], page1_only=True)
             print_ok = (len(printed) == 1 and not failed)
+            latest_p = get_patient(db_path, p_no) or updated_p
+            latest_p = _attach_sync_flags(work_dir, db_path, _attach_review_photo_dir(work_dir, latest_p))
 
             self.send_json({
                 "success": True,
@@ -1950,7 +2055,7 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
                 "print_error": print_err,
                 "overwritten": res_data["overwritten"],
                 "final_report_path": final_report_path,
-                "patient": updated_p
+                "patient": latest_p
             })
             return
 
@@ -1961,13 +2066,14 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
                 return
 
             p_no = body.get("pathology_no", "").strip().upper()
-            patient = get_patient(db_path, p_no)
-            if not patient:
-                self.send_error_json(f"未找到病理号为 [{p_no}] 的患者", status=404)
-                return
+            with patient_write_lock(p_no):
+                patient = get_patient(db_path, p_no)
+                if not patient:
+                    self.send_error_json(f"未找到病理号为 [{p_no}] 的患者", status=404)
+                    return
 
-            approved_p = _attach_review_photo_dir(work_dir, mark_patient_approved(db_path, p_no))
-            approved_p = _attach_sync_flags(work_dir, db_path, approved_p)
+                approved_p = _attach_review_photo_dir(work_dir, mark_patient_approved(db_path, p_no))
+                approved_p = _attach_sync_flags(work_dir, db_path, approved_p)
             self.send_json({
                 "success": True,
                 "message": f"患者 [{patient['name']}] (病理号: {p_no}) 已标注为【完成审核】！",
@@ -1982,61 +2088,62 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
                 return
 
             p_no = body.get("pathology_no", "").strip().upper()
-            patient = get_patient(db_path, p_no)
-            if not patient:
-                self.send_error_json(f"未找到病理号为 [{p_no}] 的患者", status=404)
-                return
+            with patient_write_lock(p_no):
+                patient = get_patient(db_path, p_no)
+                if not patient:
+                    self.send_error_json(f"未找到病理号为 [{p_no}] 的患者", status=404)
+                    return
 
-            # Locate original archived report in 已归档报告/ (strictly required)
-            arch_file = find_patient_archive_path(
-                work_dir, p_no, patient["name"],
-                extra_archive_path=patient.get("archive_dir", ""),
-            )
-
-            if not arch_file or not os.path.exists(arch_file):
-                self.send_error_json(
-                    "该患者原报告尚未归档至【已归档报告】，请先完成原报告归档后再创建免疫组化报告！",
-                    status=400
+                # Locate original archived report in 已归档报告/ (strictly required)
+                arch_file = find_patient_archive_path(
+                    work_dir, p_no, patient["name"],
+                    extra_archive_path=patient.get("archive_dir", ""),
                 )
-                return
 
-            ihc_existing = get_ihc_report(db_path, p_no)
-            conflict = _check_external_conflict_payload(
-                work_dir, db_path, patient, ["ihc_draft", "archive"], req_body=body, ihc_data=ihc_existing
-            )
-            if conflict:
-                self.send_json(conflict, status=409)
-                return
+                if not arch_file or not os.path.exists(arch_file):
+                    self.send_error_json(
+                        "该患者原报告尚未归档至【已归档报告】，请先完成原报告归档后再创建免疫组化报告！",
+                        status=400
+                    )
+                    return
 
-            force_overwrite = bool(body.get("force_overwrite", body.get("confirm_overwrite", False)))
-            pkg = create_ihc_report_package(work_dir, patient, arch_file, force_overwrite=force_overwrite)
+                ihc_existing = get_ihc_report(db_path, p_no)
+                conflict = _check_external_conflict_payload(
+                    work_dir, db_path, patient, ["ihc_draft", "archive"], req_body=body, ihc_data=ihc_existing
+                )
+                if conflict:
+                    self.send_json(conflict, status=409)
+                    return
 
-            doc_details = extract_docx_details(arch_file) or {}
-            ihc_saved = upsert_ihc_report(db_path, p_no, {
-                "ihc_created": 1,
-                "ihc_dir": pkg["ihc_dir"],
-                "ihc_doc_path": pkg["ihc_doc_path"],
-                "ihc_photo_dir": pkg["ihc_photo_dir"],
-                "source_archive_path": arch_file,
-                "source_archive_filename": pkg["source_archive_filename"],
-                "report_doctor": patient.get("report_doctor") or cfg.get("report_doctor", "张医生"),
-                "review_doctor": patient.get("review_doctor") or cfg.get("review_doctor", "李主任"),
-                "report_date": patient.get("report_date", ""),
-                "report_date_raw": patient.get("report_date_raw", ""),
-                "ihc_created_date_raw": body.get("ihc_created_date_raw") or datetime.now().strftime("%Y-%m-%d"),
-                "microscopic_desc": patient.get("microscopic_desc") or doc_details.get("microscopic_desc", ""),
-                "pathology_diag": patient.get("pathology_diag") or doc_details.get("pathology_diag", ""),
-                "selected_images": pkg["selected_images"],
-                "image_count": patient.get("image_count", 1),
-                "biopsy_sites": patient.get("biopsy_sites", []),
-                "archived": 0,
-                "archive_file": ""
-            }, mode="create")
+                force_overwrite = bool(body.get("force_overwrite", body.get("confirm_overwrite", False)))
+                pkg = create_ihc_report_package(work_dir, patient, arch_file, force_overwrite=force_overwrite)
 
-            ihc_saved = _refresh_ihc_sync_meta(work_dir, db_path, p_no, ["ihc_draft"])
-            updated_p = dict(patient)
-            updated_p["ihc_report"] = ihc_saved
-            updated_p = _attach_sync_flags(work_dir, db_path, updated_p, ihc_data=ihc_saved)
+                doc_details = extract_docx_details(arch_file) or {}
+                ihc_saved = upsert_ihc_report(db_path, p_no, {
+                    "ihc_created": 1,
+                    "ihc_dir": pkg["ihc_dir"],
+                    "ihc_doc_path": pkg["ihc_doc_path"],
+                    "ihc_photo_dir": pkg["ihc_photo_dir"],
+                    "source_archive_path": arch_file,
+                    "source_archive_filename": pkg["source_archive_filename"],
+                    "report_doctor": patient.get("report_doctor") or cfg.get("report_doctor", "张医生"),
+                    "review_doctor": patient.get("review_doctor") or cfg.get("review_doctor", "李主任"),
+                    "report_date": patient.get("report_date", ""),
+                    "report_date_raw": patient.get("report_date_raw", ""),
+                    "ihc_created_date_raw": body.get("ihc_created_date_raw") or datetime.now().strftime("%Y-%m-%d"),
+                    "microscopic_desc": patient.get("microscopic_desc") or doc_details.get("microscopic_desc", ""),
+                    "pathology_diag": patient.get("pathology_diag") or doc_details.get("pathology_diag", ""),
+                    "selected_images": pkg["selected_images"],
+                    "image_count": patient.get("image_count", 1),
+                    "biopsy_sites": patient.get("biopsy_sites", []),
+                    "archived": 0,
+                    "archive_file": ""
+                }, mode="create")
+
+                ihc_saved = _refresh_ihc_sync_meta(work_dir, db_path, p_no, ["ihc_draft"])
+                updated_p = dict(patient)
+                updated_p["ihc_report"] = ihc_saved
+                updated_p = _attach_sync_flags(work_dir, db_path, updated_p, ihc_data=ihc_saved)
             self.send_json({
                 "success": True,
                 "message": f"已为患者 [{patient['name']}] 创建独立的免疫组化报告草稿与照片目录！",
@@ -2052,83 +2159,84 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
                 return
 
             p_no = body.get("pathology_no", "").strip().upper()
-            patient = get_patient(db_path, p_no)
-            if not patient:
-                self.send_error_json(f"未找到病理号为 [{p_no}] 的患者", status=404)
-                return
+            with patient_write_lock(p_no):
+                patient = get_patient(db_path, p_no)
+                if not patient:
+                    self.send_error_json(f"未找到病理号为 [{p_no}] 的患者", status=404)
+                    return
 
-            ihc = get_ihc_report(db_path, p_no)
-            if not ihc or not ihc.get("ihc_created") or not ihc.get("ihc_doc_path"):
-                self.send_error_json("请先点击【创建免疫组化报告】后再保存", status=400)
-                return
+                ihc = get_ihc_report(db_path, p_no)
+                if not ihc or not ihc.get("ihc_created") or not ihc.get("ihc_doc_path"):
+                    self.send_error_json("请先点击【创建免疫组化报告】后再保存", status=400)
+                    return
 
-            conflict = _check_external_conflict_payload(work_dir, db_path, patient, ["ihc_draft"], req_body=body, ihc_data=ihc)
-            if conflict:
-                self.send_json(conflict, status=409)
-                return
+                conflict = _check_external_conflict_payload(work_dir, db_path, patient, ["ihc_draft"], req_body=body, ihc_data=ihc)
+                if conflict:
+                    self.send_json(conflict, status=409)
+                    return
 
-            path_diag = body.get("pathology_diag", ihc.get("pathology_diag", "")).strip()
-            micro_desc = body.get("microscopic_desc", ihc.get("microscopic_desc", "")).strip()
-            selected_images = body.get("selected_images")
-            if selected_images is None:
-                selected_images = ihc.get("selected_images", [])
-            image_count = int(body.get("image_count") or ihc.get("image_count") or patient.get("image_count", 1))
-            biopsy_sites = body.get("biopsy_sites")
-            if biopsy_sites is None:
-                biopsy_sites = ihc.get("biopsy_sites") or patient.get("biopsy_sites", [])
+                path_diag = body.get("pathology_diag", ihc.get("pathology_diag", "")).strip()
+                micro_desc = body.get("microscopic_desc", ihc.get("microscopic_desc", "")).strip()
+                selected_images = body.get("selected_images")
+                if selected_images is None:
+                    selected_images = ihc.get("selected_images", [])
+                image_count = int(body.get("image_count") or ihc.get("image_count") or patient.get("image_count", 1))
+                biopsy_sites = body.get("biopsy_sites")
+                if biopsy_sites is None:
+                    biopsy_sites = ihc.get("biopsy_sites") or patient.get("biopsy_sites", [])
 
-            rep_doc = body.get("report_doctor") or ihc.get("report_doctor") or cfg.get("report_doctor", "张医生")
-            rev_doc = body.get("review_doctor") or ihc.get("review_doctor") or cfg.get("review_doctor", "李主任")
-            rep_date_cn, rep_date_raw = normalize_report_date(body.get("report_date"))
-            if not rep_date_cn:
-                rep_date_cn = ihc.get("report_date") or patient.get("report_date", "")
-            if not rep_date_raw:
-                rep_date_raw = ihc.get("report_date_raw") or patient.get("report_date_raw", "")
+                rep_doc = body.get("report_doctor") or ihc.get("report_doctor") or cfg.get("report_doctor", "张医生")
+                rev_doc = body.get("review_doctor") or ihc.get("review_doctor") or cfg.get("review_doctor", "李主任")
+                rep_date_cn, rep_date_raw = normalize_report_date(body.get("report_date"))
+                if not rep_date_cn:
+                    rep_date_cn = ihc.get("report_date") or patient.get("report_date", "")
+                if not rep_date_raw:
+                    rep_date_raw = ihc.get("report_date_raw") or patient.get("report_date_raw", "")
 
-            data_for_doc = dict(patient)
-            data_for_doc.update({
-                "microscopic_desc": micro_desc,
-                "pathology_diag": path_diag,
-                "selected_images": selected_images,
-                "image_count": image_count,
-                "biopsy_sites": biopsy_sites,
-                "report_doctor": rep_doc,
-                "review_doctor": rev_doc,
-                "report_date": rep_date_cn
-            })
+                data_for_doc = dict(patient)
+                data_for_doc.update({
+                    "microscopic_desc": micro_desc,
+                    "pathology_diag": path_diag,
+                    "selected_images": selected_images,
+                    "image_count": image_count,
+                    "biopsy_sites": biopsy_sites,
+                    "report_doctor": rep_doc,
+                    "review_doctor": rev_doc,
+                    "report_date": rep_date_cn
+                })
 
-            templates_dir = cfg.get("templates_dir")
-            try:
-                _write_report_docx_smart(
-                    templates_dir,
-                    ihc["ihc_doc_path"],
-                    data_for_doc,
-                    existing_selected_images=ihc.get("selected_images", []),
-                    new_selected_images=selected_images,
-                    existing_image_count=ihc.get("image_count") or patient.get("image_count", 1),
-                    new_image_count=image_count,
-                    source_doc_path=ihc["ihc_doc_path"],
-                )
-            except PermissionError as pe:
-                self.send_error_json(str(pe), status=409)
-                return
+                templates_dir = cfg.get("templates_dir")
+                try:
+                    _write_report_docx_smart(
+                        templates_dir,
+                        ihc["ihc_doc_path"],
+                        data_for_doc,
+                        existing_selected_images=ihc.get("selected_images", []),
+                        new_selected_images=selected_images,
+                        existing_image_count=ihc.get("image_count") or patient.get("image_count", 1),
+                        new_image_count=image_count,
+                        source_doc_path=ihc["ihc_doc_path"],
+                    )
+                except PermissionError as pe:
+                    self.send_error_json(str(pe), status=409)
+                    return
 
-            ihc_saved = upsert_ihc_report(db_path, p_no, {
-                "report_doctor": rep_doc,
-                "review_doctor": rev_doc,
-                "report_date": rep_date_cn,
-                "report_date_raw": rep_date_raw,
-                "microscopic_desc": micro_desc,
-                "pathology_diag": path_diag,
-                "selected_images": selected_images,
-                "image_count": image_count,
-                "biopsy_sites": biopsy_sites
-            }, mode="save")
+                ihc_saved = upsert_ihc_report(db_path, p_no, {
+                    "report_doctor": rep_doc,
+                    "review_doctor": rev_doc,
+                    "report_date": rep_date_cn,
+                    "report_date_raw": rep_date_raw,
+                    "microscopic_desc": micro_desc,
+                    "pathology_diag": path_diag,
+                    "selected_images": selected_images,
+                    "image_count": image_count,
+                    "biopsy_sites": biopsy_sites
+                }, mode="save")
 
-            ihc_saved = _refresh_ihc_sync_meta(work_dir, db_path, p_no, ["ihc_draft"])
-            updated_p = dict(patient)
-            updated_p["ihc_report"] = ihc_saved
-            updated_p = _attach_sync_flags(work_dir, db_path, updated_p, ihc_data=ihc_saved)
+                ihc_saved = _refresh_ihc_sync_meta(work_dir, db_path, p_no, ["ihc_draft"])
+                updated_p = dict(patient)
+                updated_p["ihc_report"] = ihc_saved
+                updated_p = _attach_sync_flags(work_dir, db_path, updated_p, ihc_data=ihc_saved)
             self.send_json({
                 "success": True,
                 "message": f"免疫组化报告已独立保存（未改动原报告）！文件: {os.path.basename(ihc['ihc_doc_path'])}",
@@ -2145,45 +2253,58 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
                 return
 
             p_no = body.get("pathology_no", "").strip().upper()
-            patient = get_patient(db_path, p_no)
-            if not patient:
-                self.send_error_json(f"未找到病理号为 [{p_no}] 的患者", status=404)
-                return
+            with patient_write_lock(p_no):
+                patient = get_patient(db_path, p_no)
+                if not patient:
+                    self.send_error_json(f"未找到病理号为 [{p_no}] 的患者", status=404)
+                    return
 
-            ihc = get_ihc_report(db_path, p_no)
-            if not ihc or not ihc.get("ihc_created") or not ihc.get("ihc_doc_path") or not os.path.exists(ihc["ihc_doc_path"]):
-                self.send_error_json("未找到可归档的免疫组化报告，请先创建并保存免疫组化报告", status=400)
-                return
+                ihc = get_ihc_report(db_path, p_no)
+                if not ihc or not ihc.get("ihc_created"):
+                    self.send_error_json("尚未创建免疫组化报告，请先创建并保存后再归档！", status=400)
+                    return
 
-            conflict = _check_external_conflict_payload(work_dir, db_path, patient, ["ihc_draft", "ihc_archive"], req_body=body, ihc_data=ihc)
-            if conflict:
-                self.send_json(conflict, status=409)
-                return
+                if int(ihc.get("ihc_saved") or 0) != 1:
+                    self.send_error_json("该免疫组化报告尚未保存，请先编辑并点击【保存免疫组化报告】后再归档！", status=400)
+                    return
 
-            try:
-                extra_old = [ihc.get("archive_file")] if ihc.get("archive_file") else None
-                arch_res = archive_ihc_report(work_dir, patient, ihc, extra_old_paths=extra_old)
-            except PermissionError as pe:
-                self.send_error_json(str(pe), status=409)
-                return
+                conflict = _check_external_conflict_payload(work_dir, db_path, patient, ["ihc_draft", "ihc_archive"], req_body=body, ihc_data=ihc)
+                if conflict:
+                    self.send_json(conflict, status=409)
+                    return
 
-            if not arch_res.get("success"):
-                self.send_error_json(arch_res.get("error", "免疫组化报告归档失败"), status=400)
-                return
+                ihc_doc_p = str(ihc.get("ihc_doc_path") or "").strip()
+                if not ihc_doc_p or not os.path.isfile(ihc_doc_p):
+                    self.send_error_json(
+                        f"未在【特殊患者归档\\免疫组化】中找到免疫组化报告文件（{os.path.basename(ihc_doc_p) if ihc_doc_p else '未记录'}），已拒绝归档！若曾手工重命名输出文件，请先重新保存或在综合查询中同步。",
+                        status=400
+                    )
+                    return
 
-            mark_ihc_archived(db_path, p_no, arch_res["archive_file"])
-            src_upd = {}
-            if arch_res.get("source_archive_filename") and arch_res["source_archive_filename"] != ihc.get("source_archive_filename"):
-                src_upd["source_archive_filename"] = arch_res["source_archive_filename"]
-            if arch_res.get("source_archive_path") and arch_res["source_archive_path"] != ihc.get("source_archive_path"):
-                src_upd["source_archive_path"] = arch_res["source_archive_path"]
-            if src_upd:
-                update_ihc_fields_from_external(db_path, p_no, src_upd)
+                try:
+                    extra_old = [ihc.get("archive_file")] if ihc.get("archive_file") else None
+                    arch_res = archive_ihc_report(work_dir, patient, ihc, extra_old_paths=extra_old)
+                except PermissionError as pe:
+                    self.send_error_json(str(pe), status=409)
+                    return
 
-            ihc_archived = _refresh_ihc_sync_meta(work_dir, db_path, p_no, ["ihc_archive"])
-            updated_p = dict(patient)
-            updated_p["ihc_report"] = ihc_archived
-            updated_p = _attach_sync_flags(work_dir, db_path, updated_p, ihc_data=ihc_archived)
+                if not arch_res.get("success"):
+                    self.send_error_json(arch_res.get("error", "免疫组化报告归档失败"), status=400)
+                    return
+
+                mark_ihc_archived(db_path, p_no, arch_res["archive_file"])
+                src_upd = {}
+                if arch_res.get("source_archive_filename") and arch_res["source_archive_filename"] != ihc.get("source_archive_filename"):
+                    src_upd["source_archive_filename"] = arch_res["source_archive_filename"]
+                if arch_res.get("source_archive_path") and arch_res["source_archive_path"] != ihc.get("source_archive_path"):
+                    src_upd["source_archive_path"] = arch_res["source_archive_path"]
+                if src_upd:
+                    update_ihc_fields_from_external(db_path, p_no, src_upd)
+
+                ihc_archived = _refresh_ihc_sync_meta(work_dir, db_path, p_no, ["ihc_archive"])
+                updated_p = dict(patient)
+                updated_p["ihc_report"] = ihc_archived
+                updated_p = _attach_sync_flags(work_dir, db_path, updated_p, ihc_data=ihc_archived)
             self.send_json({
                 "success": True,
                 "message": f"免疫组化报告已归档至【已归档报告】：{arch_res['filename']}",
@@ -2201,19 +2322,20 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
                 return
 
             p_no = body.get("pathology_no", "").strip().upper()
-            patient = get_patient(db_path, p_no)
-            if not patient:
-                self.send_error_json(f"未找到病理号为 [{p_no}] 的患者", status=404)
-                return
+            with patient_write_lock(p_no):
+                patient = get_patient(db_path, p_no)
+                if not patient:
+                    self.send_error_json(f"未找到病理号为 [{p_no}] 的患者", status=404)
+                    return
 
-            ihc = get_ihc_report(db_path, p_no)
-            try:
-                del_res = delete_ihc_report_files(work_dir, patient, ihc_data=ihc)
-            except PermissionError as pe:
-                self.send_error_json(str(pe), status=409)
-                return
+                ihc = get_ihc_report(db_path, p_no)
+                try:
+                    del_res = delete_ihc_report_files(work_dir, patient, ihc_data=ihc)
+                except PermissionError as pe:
+                    self.send_error_json(str(pe), status=409)
+                    return
 
-            updated_p = delete_ihc_report_and_clear_status(db_path, p_no)
+                updated_p = delete_ihc_report_and_clear_status(db_path, p_no)
             self.send_json({
                 "success": True,
                 "message": f"已将患者 [{patient['name']}] 的免疫组化报告及目录移入回收站，并撤销其免疫组化状态！",
@@ -2246,105 +2368,108 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
                 return
 
             p_no = body.get("pathology_no", "").strip().upper()
-            patient = get_patient(db_path, p_no)
-            if not patient:
-                self.send_error_json(f"未找到病理号为 [{p_no}] 的患者", status=404)
-                return
+            with patient_write_lock(p_no):
+                patient = get_patient(db_path, p_no)
+                if not patient:
+                    self.send_error_json(f"未找到病理号为 [{p_no}] 的患者", status=404)
+                    return
 
-            conflict = _check_external_conflict_payload(work_dir, db_path, patient, ["draft", "entry"], req_body=body)
-            if conflict:
-                self.send_json(conflict, status=409)
-                return
+                conflict = _check_external_conflict_payload(work_dir, db_path, patient, ["draft", "entry"], req_body=body)
+                if conflict:
+                    self.send_json(conflict, status=409)
+                    return
 
-            path_diag = body.get("pathology_diag", "").strip()
-            micro_desc = body.get("microscopic_desc", "").strip()
-            selected_images = body.get("selected_images", [])
-            image_count = int(body.get("image_count") or patient.get("image_count", 1))
-            biopsy_sites = body.get("biopsy_sites") or patient.get("biopsy_sites", [])
+                path_diag = body.get("pathology_diag", "").strip()
+                micro_desc = body.get("microscopic_desc", "").strip()
+                selected_images = body.get("selected_images", [])
+                image_count = int(body.get("image_count") or patient.get("image_count", 1))
+                biopsy_sites = body.get("biopsy_sites") or patient.get("biopsy_sites", [])
 
-            final_report_path = get_final_report_path(work_dir, p_no, patient["name"], path_diag)
+                final_report_path = get_final_report_path(work_dir, p_no, patient["name"], path_diag)
 
-            data_for_doc = dict(patient)
-            data_for_doc.update({
-                "microscopic_desc": micro_desc,
-                "pathology_diag": path_diag,
-                "selected_images": selected_images,
-                "image_count": image_count,
-                "biopsy_sites": biopsy_sites,
-                "report_doctor": body.get("report_doctor") or patient.get("report_doctor") or cfg.get("report_doctor", "张医生"),
-                "review_doctor": body.get("review_doctor") or patient.get("review_doctor") or cfg.get("review_doctor", "李主任"),
-                "report_date": body.get("report_date") or patient.get("report_date")
-            })
-
-            templates_dir = cfg.get("templates_dir")
-            existing_out_doc = ""
-            if os.path.isfile(final_report_path):
-                existing_out_doc = final_report_path
-            elif patient.get("final_report_path") and os.path.isfile(patient.get("final_report_path")):
-                existing_out_doc = patient.get("final_report_path")
-            try:
-                _write_report_docx_smart(
-                    templates_dir,
-                    final_report_path,
-                    data_for_doc,
-                    existing_selected_images=patient.get("selected_images", []),
-                    new_selected_images=selected_images,
-                    existing_image_count=patient.get("image_count", 1),
-                    new_image_count=image_count,
-                    source_doc_path=existing_out_doc,
-                )
-                cleanup_stale_output_reports(work_dir, p_no, patient["name"], keep_path=final_report_path)
-            except PermissionError as pe:
-                self.send_error_json(str(pe), status=409)
-                return
-
-            # Update DB (and mark archived=2 if already archived)
-            update_patient_report_making(db_path, p_no, {
-                "pathology_diag": path_diag,
-                "microscopic_desc": micro_desc,
-                "selected_images": selected_images,
-                "final_report_path": final_report_path,
-                "is_pending_review": 1 if body.get("is_pending_review") else 0,
-                "is_needs_ihc": 1 if body.get("is_needs_ihc") else 0,
-                "is_needs_recut": 1 if body.get("is_needs_recut") else 0,
-                "report_doctor": data_for_doc["report_doctor"],
-                "review_doctor": data_for_doc["review_doctor"]
-            })
-
-            if image_count != patient["image_count"] or biopsy_sites != patient["biopsy_sites"]:
-                cur_after_making = get_patient(db_path, p_no) or patient
-                update_patient(db_path, p_no, {
-                    **cur_after_making,
+                data_for_doc = dict(patient)
+                data_for_doc.update({
+                    "microscopic_desc": micro_desc,
+                    "pathology_diag": path_diag,
+                    "selected_images": selected_images,
                     "image_count": image_count,
-                    "biopsy_sites": biopsy_sites
+                    "biopsy_sites": biopsy_sites,
+                    "report_doctor": body.get("report_doctor") or patient.get("report_doctor") or cfg.get("report_doctor", "张医生"),
+                    "review_doctor": body.get("review_doctor") or patient.get("review_doctor") or cfg.get("review_doctor", "李主任"),
+                    "report_date": body.get("report_date") or patient.get("report_date")
                 })
 
-            updated_p = get_patient(db_path, p_no)
-            try:
-                if updated_p.get("review_status") == "完成审核" and not updated_p.get("is_pending_review") and not updated_p.get("is_needs_recut"):
-                    sync_updated_report_to_special_archives(work_dir, updated_p, final_report_path)
-                else:
-                    save_special_draft_queue(work_dir, updated_p, final_report_path)
-            except PermissionError as pe:
-                self.send_error_json(str(pe), status=409)
-                return
+                templates_dir = cfg.get("templates_dir")
+                existing_out_doc = ""
+                if os.path.isfile(final_report_path):
+                    existing_out_doc = final_report_path
+                elif patient.get("final_report_path") and os.path.isfile(patient.get("final_report_path")):
+                    existing_out_doc = patient.get("final_report_path")
+                try:
+                    _write_report_docx_smart(
+                        templates_dir,
+                        final_report_path,
+                        data_for_doc,
+                        existing_selected_images=patient.get("selected_images", []),
+                        new_selected_images=selected_images,
+                        existing_image_count=patient.get("image_count", 1),
+                        new_image_count=image_count,
+                        source_doc_path=existing_out_doc,
+                    )
+                    cleanup_stale_output_reports(work_dir, p_no, patient["name"], keep_path=final_report_path)
+                except PermissionError as pe:
+                    self.send_error_json(str(pe), status=409)
+                    return
 
-            updated_p = _refresh_patient_sync_meta(
-                work_dir, db_path, p_no,
-                ["draft_output", "draft_pending", "draft_recut", "draft_approved"],
-            )
-            # Silent Word printing of Page 1 only
+                # Update DB (and mark archived=2 if already archived)
+                update_patient_report_making(db_path, p_no, {
+                    "pathology_diag": path_diag,
+                    "microscopic_desc": micro_desc,
+                    "selected_images": selected_images,
+                    "final_report_path": final_report_path,
+                    "is_pending_review": 1 if body.get("is_pending_review") else 0,
+                    "is_needs_ihc": 1 if body.get("is_needs_ihc") else 0,
+                    "is_needs_recut": 1 if body.get("is_needs_recut") else 0,
+                    "report_doctor": data_for_doc["report_doctor"],
+                    "review_doctor": data_for_doc["review_doctor"]
+                })
+
+                if image_count != patient["image_count"] or biopsy_sites != patient["biopsy_sites"]:
+                    cur_after_making = get_patient(db_path, p_no) or patient
+                    update_patient(db_path, p_no, {
+                        **cur_after_making,
+                        "image_count": image_count,
+                        "biopsy_sites": biopsy_sites
+                    })
+
+                updated_p = get_patient(db_path, p_no)
+                try:
+                    if updated_p.get("review_status") == "完成审核" and not updated_p.get("is_pending_review") and not updated_p.get("is_needs_recut"):
+                        sync_updated_report_to_special_archives(work_dir, updated_p, final_report_path)
+                    else:
+                        save_special_draft_queue(work_dir, updated_p, final_report_path)
+                except PermissionError as pe:
+                    self.send_error_json(str(pe), status=409)
+                    return
+
+                updated_p = _refresh_patient_sync_meta(
+                    work_dir, db_path, p_no,
+                    ["draft_output", "draft_pending", "draft_recut", "draft_approved"],
+                )
+
+            # Lock released BEFORE slow Word COM printing so archive/other actions never stall
             printed, failed, print_err = print_word_documents([final_report_path], page1_only=True)
             print_ok = (len(printed) == 1 and not failed)
 
-            updated_p = _attach_sync_flags(work_dir, db_path, _attach_review_photo_dir(work_dir, updated_p))
+            latest_p = get_patient(db_path, p_no) or updated_p
+            latest_p = _attach_sync_flags(work_dir, db_path, _attach_review_photo_dir(work_dir, latest_p))
             self.send_json({
                 "success": True,
                 "message": "报告已保存，已调用Word发送第1页至默认打印机！" if print_ok else f"报告已保存，但调用Word打印失败: {print_err or '请检查Word及默认打印机'}",
                 "direct_printed": print_ok,
                 "print_error": print_err,
                 "final_report_path": final_report_path,
-                "patient": updated_p
+                "patient": latest_p
             })
             return
 
@@ -2352,29 +2477,39 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
         if path.startswith("/api/patients/") and path.endswith("/status"):
             parts = path.strip("/").split("/")
             pathology_no = parts[2].strip().upper()
-            patient = get_patient(db_path, pathology_no)
-            if not patient:
-                self.send_error_json(f"未找到病理号为 [{pathology_no}] 的患者", status=404)
-                return
+            with patient_write_lock(pathology_no):
+                patient = get_patient(db_path, pathology_no)
+                if not patient:
+                    self.send_error_json(f"未找到病理号为 [{pathology_no}] 的患者", status=404)
+                    return
 
-            new_rev = body.get("review_status")
-            new_arch = body.get("archived")
+                new_rev = body.get("review_status")
+                new_arch = body.get("archived")
 
-            # Sync file operations
-            sync_status_file_operations(
-                work_dir,
-                patient,
-                new_rev if new_rev is not None else patient.get("review_status", ""),
-                new_arch if new_arch is not None else patient.get("archived", 0)
-            )
+                # Sync file operations first (strict guard — abort DB write on error)
+                sync_res = sync_status_file_operations(
+                    work_dir,
+                    patient,
+                    new_rev if new_rev is not None else patient.get("review_status", ""),
+                    new_arch if new_arch is not None else patient.get("archived", 0)
+                )
+                if not sync_res.get("success"):
+                    self.send_error_json(sync_res.get("error", "状态文件同步失败"), status=400)
+                    return
 
-            # Update database
-            updated_p = update_patient_status(db_path, pathology_no, review_status=new_rev, archived=new_arch)
-            updated_p = _refresh_patient_sync_meta(
-                work_dir, db_path, pathology_no,
-                ["archive", "draft_output", "draft_pending", "draft_recut", "draft_approved"],
-            )
-            updated_p = _attach_sync_flags(work_dir, db_path, updated_p)
+                # Update database (including archive_dir)
+                updated_p = update_patient_status(
+                    db_path,
+                    pathology_no,
+                    review_status=new_rev,
+                    archived=new_arch,
+                    archive_dir=sync_res.get("archive_dir"),
+                )
+                updated_p = _refresh_patient_sync_meta(
+                    work_dir, db_path, pathology_no,
+                    ["archive", "draft_output", "draft_pending", "draft_recut", "draft_approved"],
+                )
+                updated_p = _attach_sync_flags(work_dir, db_path, updated_p)
             self.send_json({
                 "success": True,
                 "message": f"患者 [{patient['name']}] 状态已成功更新并同步相关文件！",
@@ -2386,33 +2521,34 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
         if path == "/api/output/revoke_archive":
             p_no = body.get("pathology_no", "").strip().upper()
             report_type = body.get("report_type", "")
-            patient = get_patient(db_path, p_no)
-            if not patient:
-                self.send_error_json(f"未找到病理号为 [{p_no}] 的患者", status=404)
-                return
+            with patient_write_lock(p_no):
+                patient = get_patient(db_path, p_no)
+                if not patient:
+                    self.send_error_json(f"未找到病理号为 [{p_no}] 的患者", status=404)
+                    return
 
-            if report_type == "ihc":
-                ihc = get_ihc_report(db_path, p_no)
-                revoke_ihc_archive_files(work_dir, patient, ihc)
-                updated_ihc = revoke_ihc_archive_db(db_path, p_no)
-                updated_ihc = _refresh_ihc_sync_meta(work_dir, db_path, p_no, ["ihc_archive"])
-                updated_p = dict(patient)
-                updated_p["ihc_report"] = updated_ihc
-                updated_p = _attach_sync_flags(work_dir, db_path, updated_p, ihc_data=updated_ihc)
-                self.send_json({
-                    "success": True,
-                    "message": f"已成功撤销患者 [{patient['name']}] 的免疫组化报告归档，并从已归档目录移除了对应免疫组化报告！",
-                    "patient": updated_p
-                })
-                return
+                if report_type == "ihc":
+                    ihc = get_ihc_report(db_path, p_no)
+                    revoke_ihc_archive_files(work_dir, patient, ihc)
+                    updated_ihc = revoke_ihc_archive_db(db_path, p_no)
+                    updated_ihc = _refresh_ihc_sync_meta(work_dir, db_path, p_no, ["ihc_archive"])
+                    updated_p = dict(patient)
+                    updated_p["ihc_report"] = updated_ihc
+                    updated_p = _attach_sync_flags(work_dir, db_path, updated_p, ihc_data=updated_ihc)
+                    self.send_json({
+                        "success": True,
+                        "message": f"已成功撤销患者 [{patient['name']}] 的免疫组化报告归档，并从已归档目录移除了对应免疫组化报告！",
+                        "patient": updated_p
+                    })
+                    return
 
-            revoke_patient_archive_files(work_dir, patient)
-            updated_p = revoke_patient_archive_db(db_path, p_no)
-            updated_p = _refresh_patient_sync_meta(
-                work_dir, db_path, p_no,
-                ["archive", "draft_pending", "draft_recut", "draft_approved"],
-            )
-            updated_p = _attach_sync_flags(work_dir, db_path, updated_p)
+                revoke_patient_archive_files(work_dir, patient)
+                updated_p = revoke_patient_archive_db(db_path, p_no)
+                updated_p = _refresh_patient_sync_meta(
+                    work_dir, db_path, p_no,
+                    ["archive", "draft_pending", "draft_recut", "draft_approved"],
+                )
+                updated_p = _attach_sync_flags(work_dir, db_path, updated_p)
             self.send_json({
                 "success": True,
                 "message": f"已成功撤销患者 [{patient['name']}] 的归档状态，并从归档目录中移除了对应文件！",
@@ -2423,18 +2559,19 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
         # 15. Revoke Approval (Requirement 3.1)
         if path == "/api/output/revoke_approval":
             p_no = body.get("pathology_no", "").strip().upper()
-            patient = get_patient(db_path, p_no)
-            if not patient:
-                self.send_error_json(f"未找到病理号为 [{p_no}] 的患者", status=404)
-                return
+            with patient_write_lock(p_no):
+                patient = get_patient(db_path, p_no)
+                if not patient:
+                    self.send_error_json(f"未找到病理号为 [{p_no}] 的患者", status=404)
+                    return
 
-            updated_p = revoke_patient_approval_db(db_path, p_no)
-            revoke_patient_approval_files(work_dir, patient, updated_p.get("review_status", ""))
-            updated_p = _refresh_patient_sync_meta(
-                work_dir, db_path, p_no,
-                ["draft_pending", "draft_recut", "draft_approved"],
-            )
-            updated_p = _attach_sync_flags(work_dir, db_path, _attach_review_photo_dir(work_dir, updated_p))
+                updated_p = revoke_patient_approval_db(db_path, p_no)
+                revoke_patient_approval_files(work_dir, patient, updated_p.get("review_status", ""))
+                updated_p = _refresh_patient_sync_meta(
+                    work_dir, db_path, p_no,
+                    ["draft_pending", "draft_recut", "draft_approved"],
+                )
+                updated_p = _attach_sync_flags(work_dir, db_path, _attach_review_photo_dir(work_dir, updated_p))
             self.send_json({
                 "success": True,
                 "message": f"已成功撤销患者 [{patient['name']}] 的完成审核状态，患者已返回待审核列表！",
@@ -2726,9 +2863,7 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
                         ["draft_output", "draft_pending", "draft_recut", "draft_approved"],
                     )
                 elif chosen_role == "archive":
-                    src_rep = patient.get("final_report_path")
-                    if not src_rep or not os.path.isfile(src_rep):
-                        src_rep = patient.get("word_path")
+                    src_rep = str(patient.get("final_report_path") or "").strip()
                     if src_rep and os.path.isfile(src_rep) and not any(m["role"] == "draft_output" for m in sync_info["modified_files"]):
                         arch_res = archive_patient_report(
                             work_dir,
@@ -2737,10 +2872,19 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
                             is_from_review=(patient.get("review_status") == "完成审核"),
                             extra_old_paths=[patient.get("archive_dir"), chosen_path],
                         )
+                        if not arch_res.get("success"):
+                            self.send_error_json(arch_res.get("error", "覆盖已归档报告失败"), status=400)
+                            return
                         update_patient_fields_from_external(db_path, p_no, {"archive_dir": arch_res["archive_dir"], "archived": 1})
-                    else:
+                    elif str(patient.get("pathology_diag") or "").strip() or str(patient.get("microscopic_desc") or "").strip():
                         generate_report_file(templates_dir, chosen_path, patient)
                         update_patient_fields_from_external(db_path, p_no, {"archive_dir": chosen_path, "archived": 1})
+                    else:
+                        self.send_error_json(
+                            "未找到成品报告且系统内无已保存诊断内容，已拒绝反向覆盖以防覆盖为空白报告！请先在【报告制作】保存后再同步。",
+                            status=400
+                        )
+                        return
                     updated_p = _refresh_patient_sync_meta(
                         work_dir, db_path, p_no,
                         ["archive", "draft_approved"],
@@ -3150,23 +3294,24 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
         # Delete patient (Requirement 3)
         if path.startswith("/api/patients/"):
             pathology_no = path.strip("/").split("/")[2].strip().upper()
-            patient = get_patient(db_path, pathology_no)
-            if not patient:
-                self.send_error_json(f"未找到病理号为 [{pathology_no}] 的患者", status=404)
-                return
+            with patient_write_lock(pathology_no):
+                patient = get_patient(db_path, pathology_no)
+                if not patient:
+                    self.send_error_json(f"未找到病理号为 [{pathology_no}] 的患者", status=404)
+                    return
 
-            # Delete all related files and folders (RecycleBinFailedError aborts before DB deletion)
-            ihc_data = get_ihc_report(db_path, pathology_no)
-            del_res = delete_patient_all_files(work_dir, patient, ihc_data=ihc_data)
-            if not del_res.get("success") and del_res.get("errors"):
-                self.send_error_json(
-                    "部分文件未能安全移除（可能正被占用），为避免数据库失去关联记录已中止删库：" + "；".join(del_res["errors"]),
-                    status=409
-                )
-                return
+                # Delete all related files and folders (RecycleBinFailedError aborts before DB deletion)
+                ihc_data = get_ihc_report(db_path, pathology_no)
+                del_res = delete_patient_all_files(work_dir, patient, ihc_data=ihc_data)
+                if not del_res.get("success") and del_res.get("errors"):
+                    self.send_error_json(
+                        "部分文件未能安全移除（可能正被占用），为避免数据库失去关联记录已中止删库：" + "；".join(del_res["errors"]),
+                        status=409
+                    )
+                    return
 
-            # Delete from SQLite database (internally creates pre_delete snapshot first)
-            delete_patient(db_path, pathology_no)
+                # Delete from SQLite database (internally creates pre_delete snapshot first)
+                delete_patient(db_path, pathology_no)
 
             self.send_json({
                 "success": True,
@@ -3179,6 +3324,15 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
         self.send_error_json("未知的DELETE API接口", status=404)
 
     def handle_api_put(self, path):
+        if path.startswith("/api/patients/"):
+            body = self.read_json_body()
+            old_no = path.strip("/").split("/")[2].strip().upper()
+            new_no = str(body.get("pathology_no", old_no) or old_no).strip().upper()
+            with patient_write_lock(old_no, new_no):
+                return self._handle_api_put_locked(path)
+        return self._handle_api_put_locked(path)
+
+    def _handle_api_put_locked(self, path):
         cfg = load_config()
         work_dir = cfg.get("work_dir")
         db_path = get_database_path(work_dir) if work_dir else None
