@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-皮肤病理报告系统 - 快速入门操作手册 PDF 生成脚本 (v7.2 标准 SOP 版)
+皮肤病理报告系统 - 快速入门操作手册 PDF 生成脚本 (v7.3 标准 SOP 版)
 定位：纯临床实操标准作业程序 (SOP)，聚焦“需要做什么、怎么做、不能做什么”，
       语言通俗简练，配系统流程图与脱敏 WebUI 实景标注截图。
 """
@@ -288,7 +288,7 @@ def _page_footer(canvas, doc):
     canvas.saveState()
     canvas.setFont("YaHei", 8)
     canvas.setFillColor(GRAY_TEXT)
-    canvas.drawString(18 * mm, 10 * mm, "皮肤病理报告系统 v7.2｜标准操作手册 (SOP)")
+    canvas.drawString(18 * mm, 10 * mm, "皮肤病理报告系统 v7.3｜标准操作手册 (SOP)")
     canvas.drawRightString(A4[0] - 18 * mm, 10 * mm, f"第 {doc.page} 页")
     canvas.restoreState()
 
@@ -308,7 +308,7 @@ def build_manual_pdf(pdf_path, screenshots_dir=None):
         rightMargin=18 * mm,
         topMargin=14 * mm,
         bottomMargin=16 * mm,
-        title="皮肤病理报告系统 快速入门操作手册 (SOP v7.2)",
+        title="皮肤病理报告系统 快速入门操作手册 (SOP v7.3)",
     )
     st = _styles()
     story = []
@@ -317,7 +317,7 @@ def build_manual_pdf(pdf_path, screenshots_dir=None):
     banner = Table(
         [
             [Paragraph("皮肤病理报告系统 · 快速入门操作手册", st["title"])],
-            [Paragraph("版本：v7.2 标准操作指南 (SOP)｜极简上手·一看就会·直接照做", st["subtitle"])],
+            [Paragraph("版本：v7.3 标准操作指南 (SOP)｜极简上手·一看就会·直接照做", st["subtitle"])],
         ],
         colWidths=[174 * mm],
     )
@@ -490,12 +490,12 @@ def build_manual_pdf(pdf_path, screenshots_dir=None):
         st,
         "SOP-06",
         "报告三栏精准筛选、列表批量打印、领取签名单与综合查询",
-        need_do="按报告日/完成审核日/组化生成日精确筛选三栏已归档报告并批量打印当前列表，导出签名单；在综合查询一键刷新同步并定位具体外改 Word 目录。",
+        need_do="按报告日/完成审核日/组化生成日精确筛选三栏已归档报告并批量打印当前列表，导出签名单；在综合查询按病理诊断及四维全态筛选，并一键刷新定位具体外改 Word 目录。",
         how_to=(
             "<b>①②③ 三栏列表一键打印：</b>「报告输出」默认显示<b>报告日期=今日</b>且正式已归档的报告（按需勾选「显示需重新归档报告」），点各栏【<b>一键打印列表中的所有报告</b>】按当前筛选条件批量打印第 1 页。<br/>"
             "<b>④ 多维度日期过滤：</b>中栏支持<b>完成审核日期</b>（今日/本周/全部），右栏支持<b>组化生成日期</b>（与编辑页修改的报告日期独立）。<br/>"
             "<b>⑤ 导签名单：</b>切到顶部「<b>报告签名单</b>」页签，一键生成 Word 版和 Excel 版患者报告领取签名单。<br/>"
-            "<b>⑥ 查历史、刷新外改与定位目录：</b>切到「<b>病历综合查询</b>」，点右上【<b>刷新列表</b>】同步最新状态并检测外部 Word 修改；若出现「Word已外改」则【<b>目录</b>】按钮会高亮，点开可看到黄色标记的「<b>已外部修改</b>」具体文件夹；状态调整请点【<b>修改状态</b>】。"
+            "<b>⑥ 查历史、病理诊断检索与四维全态筛选：</b>切到「<b>病历综合查询</b>」（默认展示全部患者），支持独立【<b>病理诊断</b>】检索框及「<b>报告进度 × 审核流转 × 免疫组化 × 外部Word</b>」四维正交组合筛选；点右上【<b>刷新列表</b>】重检外部 Word 修改，点高亮【<b>目录</b>】可黄标定位具体外改文件夹，调整状态点【<b>修改状态</b>】。"
         ),
         do_not=(
             "• <b>不要</b>混淆组化列表的「组化生成日期（创建副本时间）」与组化界面手动修改的「报告日期（Word 内日期）」。<br/>"

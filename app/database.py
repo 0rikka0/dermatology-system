@@ -792,8 +792,9 @@ def _append_date_filter(conditions, values, date_expr, single_date=None, start_d
         values.append(e_date)
 
 
-def _append_prefix_filter(conditions, values, prefix=None, prefixes=None):
+def _append_prefix_filter(conditions, values, prefix=None, prefixes=None, alias=""):
     """Append single-prefix or multi-prefix SQL conditions."""
+    col_prefix = f"{alias}.prefix" if alias else "prefix"
     if prefixes is not None:
         if "ALL" in prefixes or "所有" in prefixes:
             return
@@ -801,9 +802,9 @@ def _append_prefix_filter(conditions, values, prefix=None, prefixes=None):
         for pfx in prefixes:
             pfx_clean = str(pfx).strip().upper()
             if pfx_clean in ("", "NONE", "普通", "无前缀"):
-                prefix_conds.append("(prefix = '' OR prefix IS NULL)")
+                prefix_conds.append(f"({col_prefix} = '' OR {col_prefix} IS NULL)")
             else:
-                prefix_conds.append("UPPER(prefix) = ?")
+                prefix_conds.append(f"UPPER({col_prefix}) = ?")
                 values.append(pfx_clean)
         if prefix_conds:
             conditions.append("(" + " OR ".join(prefix_conds) + ")")
@@ -815,30 +816,31 @@ def _append_prefix_filter(conditions, values, prefix=None, prefixes=None):
     pfx_val = str(prefix or "").strip().upper()
     if pfx_val and pfx_val not in ("ALL", "所有"):
         if pfx_val in ("NONE", "普通", "无前缀"):
-            conditions.append("(prefix = '' OR prefix IS NULL)")
+            conditions.append(f"({col_prefix} = '' OR {col_prefix} IS NULL)")
         else:
-            conditions.append("UPPER(prefix) = ?")
+            conditions.append(f"UPPER({col_prefix}) = ?")
             values.append(pfx_val)
 
 
-def _append_keyword_filter(conditions, values, keyword=None, full_fields=False):
+def _append_keyword_filter(conditions, values, keyword=None, full_fields=False, alias="", ihc_alias=""):
     """Append keyword LIKE filter across patient name, pathology_no, and key fields."""
     kw = str(keyword or "").strip()
     if not kw:
         return
     kw_like = f"%{kw}%"
+    def _c(col):
+        return f"{alias}.{col}" if alias else col
+
+    field_list = ["name", "pathology_no", "inpatient_no", "outpatient_no", "clinical_diagnosis"]
     if full_fields:
-        conditions.append(
-            "(name LIKE ? OR pathology_no LIKE ? OR inpatient_no LIKE ? OR outpatient_no LIKE ? "
-            "OR clinical_diagnosis LIKE ? OR biopsy_sites LIKE ? OR referring_doctor LIKE ? OR pathology_diag LIKE ?)"
-        )
-        values.extend([kw_like] * 8)
-    else:
-        conditions.append(
-            "(name LIKE ? OR pathology_no LIKE ? OR inpatient_no LIKE ? OR outpatient_no LIKE ? "
-            "OR clinical_diagnosis LIKE ? OR pathology_diag LIKE ?)"
-        )
-        values.extend([kw_like] * 6)
+        field_list.extend(["biopsy_sites", "referring_doctor"])
+    field_list.append("pathology_diag")
+
+    exprs = [f"COALESCE({_c(f)}, '') LIKE ?" for f in field_list]
+    if ihc_alias:
+        exprs.append(f"COALESCE({ihc_alias}.pathology_diag, '') LIKE ?")
+    conditions.append("(" + " OR ".join(exprs) + ")")
+    values.extend([kw_like] * len(exprs))
 
 
 def get_today_patients(db_path, today_raw=None, report_date=None, submission_date=None, keyword=None):
@@ -1477,16 +1479,23 @@ def get_patients_for_ihc(db_path, report_date=None, submission_date=None, keywor
         return [_extract_joined_ihc_dict(patient_row_to_dict(r)) for r in rows]
 
 
-def search_patients(db_path, query_params):
-    """Search patients across all criteria including dates, prefix, archived and review status."""
+def search_patients(db_path, query_params, limit=300):
+    """
+    Search patients across date ranges, prefix, dedicated pathology_diag, keywords,
+    and orthogonal cross-module statuses (primary progress, review/recut, IHC report).
+    Also preserves backward compatibility for legacy 'archived' and 'review_status' values.
+    """
     conditions = []
     values = []
+
+    p_sub_expr = "COALESCE(NULLIF(p.submission_date_raw, ''), NULLIF(p.report_date_raw, ''), substr(p.created_at, 1, 10))"
+    p_rep_expr = "COALESCE(NULLIF(p.report_date_raw, ''), substr(p.created_at, 1, 10))"
 
     # 1. Date range filter (by submission date)
     _append_date_filter(
         conditions,
         values,
-        SUB_DATE_EXPR,
+        p_sub_expr,
         start_date=query_params.get("start_date", ""),
         end_date=query_params.get("end_date", "")
     )
@@ -1495,72 +1504,187 @@ def search_patients(db_path, query_params):
     _append_date_filter(
         conditions,
         values,
-        REP_DATE_EXPR,
+        p_rep_expr,
         start_date=query_params.get("report_start_date", ""),
         end_date=query_params.get("report_end_date", "")
     )
 
     # 2. Prefix filter
-    _append_prefix_filter(conditions, values, prefix=query_params.get("prefix", ""))
+    _append_prefix_filter(conditions, values, prefix=query_params.get("prefix", ""), alias="p")
 
-    # 3. Archive status filter
-    archived_val = str(query_params.get("archived", "")).strip().upper()
-    if archived_val != "" and archived_val not in ("ALL", "所有"):
-        try:
-            conditions.append("archived = ?")
-            values.append(int(archived_val))
-        except ValueError:
-            pass
+    # 3. Primary report making/archive progress filter (with legacy archived fallback)
+    prog = str(query_params.get("progress", "") or "").strip().upper()
+    if prog and prog not in ("ALL", "所有"):
+        if prog == "UNSAVED":
+            conditions.append("(COALESCE(p.archived, 0) = 0 AND (p.final_report_path IS NULL OR TRIM(p.final_report_path) = ''))")
+        elif prog == "SAVED_UNARCHIVED":
+            conditions.append("(COALESCE(p.archived, 0) = 0 AND p.final_report_path IS NOT NULL AND TRIM(p.final_report_path) != '')")
+        elif prog == "REARCHIVE":
+            conditions.append("(COALESCE(p.archived, 0) = 2)")
+        elif prog == "UNARCHIVED_ALL":
+            conditions.append("(COALESCE(p.archived, 0) IN (0, 2))")
+        elif prog == "ARCHIVED":
+            conditions.append("(COALESCE(p.archived, 0) = 1)")
+    else:
+        archived_val = str(query_params.get("archived", "") or "").strip().upper()
+        if archived_val != "" and archived_val not in ("ALL", "所有"):
+            try:
+                conditions.append("COALESCE(p.archived, 0) = ?")
+                values.append(int(archived_val))
+            except ValueError:
+                pass
 
-    # 4. Review status filter
-    rev_status = str(query_params.get("review_status", "")).strip()
-    if rev_status and rev_status not in ("ALL", "所有"):
-        if rev_status in ("普通", "无需审核"):
-            conditions.append("(review_status = '无需审核' OR review_status = '' OR review_status IS NULL)")
-        elif rev_status == "待审核":
-            conditions.append("(review_status LIKE '%待审核%')")
+    # 4. Review / recut status filter (covering exclusive, coexisting, approved sources, and legacy aliases)
+    rev_status = str(query_params.get("review_status", "") or "").strip()
+    rev_upper = rev_status.upper()
+    if rev_status and rev_upper not in ("ALL", "所有"):
+        if rev_upper in ("NORMAL", "NONE") or rev_status in ("普通", "无需审核"):
+            conditions.append(
+                "(COALESCE(p.is_pending_review, 0) = 0 AND COALESCE(p.is_needs_recut, 0) = 0 "
+                "AND COALESCE(p.review_status, '') != '完成审核' "
+                "AND COALESCE(p.review_status, '') NOT LIKE '%待审核%' "
+                "AND COALESCE(p.review_status, '') NOT LIKE '%重切%')"
+            )
+        elif rev_upper == "PENDING_OR_RECUT":
+            conditions.append(
+                "((COALESCE(p.is_pending_review, 0) = 1 OR COALESCE(p.is_needs_recut, 0) = 1 "
+                "OR p.review_status LIKE '%待审核%' OR p.review_status LIKE '%重切%') "
+                "AND COALESCE(p.review_status, '') != '完成审核')"
+            )
+        elif rev_upper == "PENDING_ONLY":
+            conditions.append(
+                "((COALESCE(p.is_pending_review, 0) = 1 OR p.review_status LIKE '%待审核%') "
+                "AND COALESCE(p.is_needs_recut, 0) = 0 AND COALESCE(p.review_status, '') NOT LIKE '%重切%' "
+                "AND COALESCE(p.review_status, '') != '完成审核')"
+            )
+        elif rev_upper == "RECUT_ONLY":
+            conditions.append(
+                "((COALESCE(p.is_needs_recut, 0) = 1 OR p.review_status LIKE '%重切%') "
+                "AND COALESCE(p.is_pending_review, 0) = 0 AND COALESCE(p.review_status, '') NOT LIKE '%待审核%' "
+                "AND COALESCE(p.review_status, '') != '完成审核')"
+            )
+        elif rev_upper == "PENDING_AND_RECUT":
+            conditions.append(
+                "((COALESCE(p.is_pending_review, 0) = 1 OR p.review_status LIKE '%待审核%') "
+                "AND (COALESCE(p.is_needs_recut, 0) = 1 OR p.review_status LIKE '%重切%') "
+                "AND COALESCE(p.review_status, '') != '完成审核')"
+            )
+        elif rev_upper == "PENDING" or rev_status == "待审核":
+            conditions.append(
+                "((COALESCE(p.is_pending_review, 0) = 1 OR p.review_status LIKE '%待审核%') "
+                "AND COALESCE(p.review_status, '') != '完成审核')"
+            )
+        elif rev_upper == "RECUT" or rev_status == "重切":
+            conditions.append(
+                "((COALESCE(p.is_needs_recut, 0) = 1 OR p.review_status LIKE '%重切%') "
+                "AND COALESCE(p.review_status, '') != '完成审核')"
+            )
+        elif rev_upper == "APPROVED" or rev_status == "完成审核":
+            conditions.append("p.review_status = '完成审核'")
+        elif rev_upper == "APPROVED_FROM_PENDING":
+            conditions.append("(p.review_status = '完成审核' AND COALESCE(p.approved_from_status, '') LIKE '%待审核%')")
+        elif rev_upper == "APPROVED_FROM_RECUT":
+            conditions.append("(p.review_status = '完成审核' AND COALESCE(p.approved_from_status, '') LIKE '%重切%')")
         elif rev_status == "免疫组化":
-            conditions.append("(review_status LIKE '%免疫组化%' OR is_needs_ihc = 1)")
-        elif rev_status == "重切":
-            conditions.append("(review_status LIKE '%重切%')")
-        elif rev_status == "完成审核":
-            conditions.append("review_status = '完成审核'")
+            conditions.append(
+                "(p.review_status LIKE '%免疫组化%' OR COALESCE(p.is_needs_ihc, 0) = 1 OR COALESCE(ihc.ihc_created, 0) = 1)"
+            )
         else:
-            conditions.append("review_status = ?")
+            conditions.append("p.review_status = ?")
             values.append(rev_status)
 
-    _append_keyword_filter(conditions, values, keyword=query_params.get("keyword", ""), full_fields=True)
+    # 5. Independent IHC module status filter (orthogonal to primary progress and review status)
+    ihc_status = str(query_params.get("ihc_status", "") or "").strip().upper()
+    if ihc_status and ihc_status not in ("ALL", "所有"):
+        if ihc_status in ("NONE", "NO_IHC"):
+            conditions.append(
+                "(COALESCE(p.is_needs_ihc, 0) = 0 AND COALESCE(p.review_status, '') NOT LIKE '%免疫组化%' AND COALESCE(ihc.ihc_created, 0) = 0)"
+            )
+        elif ihc_status == "ANY":
+            conditions.append(
+                "(COALESCE(p.is_needs_ihc, 0) = 1 OR COALESCE(p.review_status, '') LIKE '%免疫组化%' OR COALESCE(ihc.ihc_created, 0) = 1)"
+            )
+        elif ihc_status == "NOT_CREATED":
+            conditions.append(
+                "((COALESCE(p.is_needs_ihc, 0) = 1 OR COALESCE(p.review_status, '') LIKE '%免疫组化%') AND COALESCE(ihc.ihc_created, 0) = 0)"
+            )
+        elif ihc_status == "CREATED_UNSAVED":
+            conditions.append("(COALESCE(ihc.ihc_created, 0) = 1 AND COALESCE(ihc.archived, 0) = 0 AND COALESCE(ihc.ihc_saved, 0) = 0)")
+        elif ihc_status == "SAVED_UNARCHIVED":
+            conditions.append("(COALESCE(ihc.ihc_created, 0) = 1 AND COALESCE(ihc.archived, 0) = 0 AND COALESCE(ihc.ihc_saved, 0) = 1)")
+        elif ihc_status == "REARCHIVE":
+            conditions.append("(COALESCE(ihc.ihc_created, 0) = 1 AND COALESCE(ihc.archived, 0) = 2)")
+        elif ihc_status == "CREATED_UNARCHIVED":
+            conditions.append("(COALESCE(ihc.ihc_created, 0) = 1 AND COALESCE(ihc.archived, 0) IN (0, 2))")
+        elif ihc_status == "ARCHIVED":
+            conditions.append("(COALESCE(ihc.ihc_created, 0) = 1 AND COALESCE(ihc.archived, 0) = 1)")
 
-    name = query_params.get("name", "").strip()
+    _append_keyword_filter(conditions, values, keyword=query_params.get("keyword", ""), full_fields=True, alias="p", ihc_alias="ihc")
+
+    # 6. Dedicated pathology diagnosis filter (matches primary and/or IHC diagnosis)
+    diag_kw = str(query_params.get("pathology_diag", "") or "").strip()
+    if diag_kw:
+        diag_like = f"%{diag_kw}%"
+        conditions.append("(COALESCE(p.pathology_diag, '') LIKE ? OR COALESCE(ihc.pathology_diag, '') LIKE ?)")
+        values.extend([diag_like, diag_like])
+
+    name = str(query_params.get("name", "") or "").strip()
     if name:
-        conditions.append("name LIKE ?")
+        conditions.append("COALESCE(p.name, '') LIKE ?")
         values.append(f"%{name}%")
 
-    pathology_no = query_params.get("pathology_no", "").strip()
+    pathology_no = str(query_params.get("pathology_no", "") or "").strip()
     if pathology_no:
-        conditions.append("pathology_no LIKE ?")
+        conditions.append("COALESCE(p.pathology_no, '') LIKE ?")
         values.append(f"%{pathology_no}%")
 
-    inpatient_no = query_params.get("inpatient_no", "").strip()
+    inpatient_no = str(query_params.get("inpatient_no", "") or "").strip()
     if inpatient_no:
-        conditions.append("inpatient_no LIKE ?")
+        conditions.append("COALESCE(p.inpatient_no, '') LIKE ?")
         values.append(f"%{inpatient_no}%")
 
-    outpatient_no = query_params.get("outpatient_no", "").strip()
+    outpatient_no = str(query_params.get("outpatient_no", "") or "").strip()
     if outpatient_no:
-        conditions.append("outpatient_no LIKE ?")
+        conditions.append("COALESCE(p.outpatient_no, '') LIKE ?")
         values.append(f"%{outpatient_no}%")
 
-    sql = "SELECT * FROM patients"
+    sql = """
+        SELECT p.*,
+               ihc.ihc_created AS ihc_created,
+               ihc.ihc_saved AS ihc_saved,
+               ihc.ihc_dir AS ihc_dir,
+               ihc.ihc_doc_path AS ihc_doc_path,
+               ihc.ihc_photo_dir AS ihc_photo_dir,
+               ihc.source_archive_path AS ihc_source_archive_path,
+               ihc.source_archive_filename AS ihc_source_archive_filename,
+               ihc.report_doctor AS ihc_report_doctor,
+               ihc.review_doctor AS ihc_review_doctor,
+               ihc.report_date AS ihc_report_date,
+               ihc.report_date_raw AS ihc_report_date_raw,
+               ihc.ihc_created_date AS ihc_created_date,
+               ihc.ihc_created_date_raw AS ihc_created_date_raw,
+               ihc.microscopic_desc AS ihc_microscopic_desc,
+               ihc.pathology_diag AS ihc_pathology_diag,
+               ihc.selected_images AS ihc_selected_images,
+               ihc.image_count AS ihc_image_count,
+               ihc.biopsy_sites AS ihc_biopsy_sites,
+               ihc.archived AS ihc_archived,
+               ihc.archive_file AS ihc_archive_file,
+               ihc.doc_sync_meta AS ihc_doc_sync_meta
+        FROM patients p
+        LEFT JOIN ihc_reports ihc ON p.pathology_no = ihc.pathology_no
+    """
     if conditions:
         sql += " WHERE " + " AND ".join(conditions)
-    sql += " ORDER BY created_at DESC, pathology_no DESC LIMIT 300"
+    sql += " ORDER BY p.created_at DESC, p.pathology_no DESC"
+    if limit is not None and int(limit) > 0:
+        sql += f" LIMIT {int(limit)}"
 
     with get_connection(db_path) as conn:
         cursor = conn.cursor()
         cursor.execute(sql, values)
         rows = cursor.fetchall()
-        return [patient_row_to_dict(r) for r in rows]
+        return [_extract_joined_ihc_dict(patient_row_to_dict(r)) for r in rows]
 
 
 def _query_output_patients(db_path, base_conditions, prefix=None, today_only=False, today_str=None,

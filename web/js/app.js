@@ -355,12 +355,15 @@ function startApp() {
   const searchStartDateInput = document.getElementById("search-start-date");
   const searchEndDateInput = document.getElementById("search-end-date");
   const searchPrefixSelect = document.getElementById("search-prefix");
-  const searchArchivedSelect = document.getElementById("search-archived");
+  const searchProgressSelect = document.getElementById("search-progress");
   const searchReviewStatusSelect = document.getElementById("search-review-status");
+  const searchIhcStatusSelect = document.getElementById("search-ihc-status");
+  const searchExtModSelect = document.getElementById("search-ext-mod");
   const searchNameInput = document.getElementById("search-name");
   const searchPathologyNoInput = document.getElementById("search-pathology-no");
   const searchInpatientNoInput = document.getElementById("search-inpatient-no");
   const searchOutpatientNoInput = document.getElementById("search-outpatient-no");
+  const searchPathologyDiagInput = document.getElementById("search-pathology-diag");
   const searchKeywordInput = document.getElementById("search-keyword");
   const btnResetSearch = document.getElementById("btn-reset-search");
   const btnRefreshSearch = document.getElementById("btn-refresh-search");
@@ -1553,12 +1556,15 @@ function startApp() {
     if (searchStartDateInput && searchStartDateInput.value) params.append("start_date", searchStartDateInput.value);
     if (searchEndDateInput && searchEndDateInput.value) params.append("end_date", searchEndDateInput.value);
     if (searchPrefixSelect && searchPrefixSelect.value && searchPrefixSelect.value !== "ALL") params.append("prefix", searchPrefixSelect.value);
-    if (searchArchivedSelect && searchArchivedSelect.value && searchArchivedSelect.value !== "ALL") params.append("archived", searchArchivedSelect.value);
+    if (searchProgressSelect && searchProgressSelect.value && searchProgressSelect.value !== "ALL") params.append("progress", searchProgressSelect.value);
     if (searchReviewStatusSelect && searchReviewStatusSelect.value && searchReviewStatusSelect.value !== "ALL") params.append("review_status", searchReviewStatusSelect.value);
+    if (searchIhcStatusSelect && searchIhcStatusSelect.value && searchIhcStatusSelect.value !== "ALL") params.append("ihc_status", searchIhcStatusSelect.value);
+    if (searchExtModSelect && searchExtModSelect.value && searchExtModSelect.value !== "ALL") params.append("ext_mod", searchExtModSelect.value);
     if (searchNameInput.value.trim()) params.append("name", searchNameInput.value.trim());
     if (searchPathologyNoInput.value.trim()) params.append("pathology_no", searchPathologyNoInput.value.trim());
     if (searchInpatientNoInput.value.trim()) params.append("inpatient_no", searchInpatientNoInput.value.trim());
     if (searchOutpatientNoInput.value.trim()) params.append("outpatient_no", searchOutpatientNoInput.value.trim());
+    if (searchPathologyDiagInput && searchPathologyDiagInput.value.trim()) params.append("pathology_diag", searchPathologyDiagInput.value.trim());
     if (searchKeywordInput && searchKeywordInput.value.trim()) params.append("keyword", searchKeywordInput.value.trim());
 
     try {
@@ -1603,6 +1609,18 @@ function startApp() {
     triggerOnInput: false
   });
 
+  [
+    searchPrefixSelect,
+    searchProgressSelect,
+    searchReviewStatusSelect,
+    searchIhcStatusSelect,
+    searchExtModSelect
+  ].forEach((selEl) => {
+    if (selEl) {
+      selEl.addEventListener("change", () => doSearch());
+    }
+  });
+
   searchForm.addEventListener("submit", (e) => {
     e.preventDefault();
     doSearch();
@@ -1628,16 +1646,73 @@ function startApp() {
     if (searchStartDateInput) searchStartDateInput.value = "";
     if (searchEndDateInput) searchEndDateInput.value = "";
     if (searchPrefixSelect) searchPrefixSelect.value = "ALL";
-    if (searchArchivedSelect) searchArchivedSelect.value = "ALL";
+    if (searchProgressSelect) searchProgressSelect.value = "ALL";
     if (searchReviewStatusSelect) searchReviewStatusSelect.value = "ALL";
+    if (searchIhcStatusSelect) searchIhcStatusSelect.value = "ALL";
+    if (searchExtModSelect) searchExtModSelect.value = "ALL";
     searchNameInput.value = "";
     searchPathologyNoInput.value = "";
     searchInpatientNoInput.value = "";
     searchOutpatientNoInput.value = "";
+    if (searchPathologyDiagInput) searchPathologyDiagInput.value = "";
     if (searchKeywordInput) searchKeywordInput.value = "";
     doSearch();
-    showToast("已清空所有筛选条件，显示全量结果！", "info");
+    showToast("已清空所有筛选条件，显示所有患者！", "info");
   });
+
+  function renderSearchRowStatusBadges(p) {
+    const badges = [];
+    const rev = String(p.review_status || "");
+    const hasSavedDraft = !!(p.final_report_path && String(p.final_report_path).trim());
+
+    // 1. Primary report progress badge
+    if (p.archived === 1) {
+      badges.push(`<span class="badge-status badge-archived">已归档</span>`);
+    } else if (p.archived === 2) {
+      badges.push(`<span class="badge-status badge-rearchive">需重新归档</span>`);
+    } else if (hasSavedDraft) {
+      badges.push(`<span class="badge-status badge-saved">已保存</span>`);
+    } else {
+      badges.push(`<span class="badge-status badge-unsaved">未录入</span>`);
+    }
+
+    // 2. Review / recut workflow badges
+    if (rev === "完成审核") {
+      const srcTip = p.approved_from_status ? ` title="原队列: ${p.approved_from_status}"` : "";
+      badges.push(`<span class="badge-status badge-approved"${srcTip}>完成审核</span>`);
+    } else {
+      if (p.is_pending_review === 1 || rev.includes("待审核")) {
+        badges.push(`<span class="badge-status badge-pending">待审核</span>`);
+      }
+      if (p.is_needs_recut === 1 || rev.includes("重切")) {
+        badges.push(`<span class="badge-status badge-recut">重切</span>`);
+      }
+    }
+
+    // 3. Independent IHC module progress badge
+    const ihc = p.ihc_report || {};
+    const ihcCreated = Number(ihc.ihc_created || 0) === 1;
+    const ihcRelevant = p.is_needs_ihc === 1 || rev.includes("免疫组化") || ihcCreated;
+    if (ihcRelevant) {
+      if (ihcCreated) {
+        const ihcArch = Number(ihc.archived || 0);
+        const ihcSaved = Number(ihc.ihc_saved || 0) === 1;
+        if (ihcArch === 1) {
+          badges.push(`<span class="badge-status badge-ihc">组化已归档</span>`);
+        } else if (ihcArch === 2) {
+          badges.push(`<span class="badge-status badge-rearchive">组化需重归</span>`);
+        } else if (ihcSaved) {
+          badges.push(`<span class="badge-status badge-ihc-saved">组化已保存</span>`);
+        } else {
+          badges.push(`<span class="badge-status badge-ihc">组化已创建未保存</span>`);
+        }
+      } else {
+        badges.push(`<span class="badge-status badge-ihc">组化未创建</span>`);
+      }
+    }
+
+    return badges.map(b => b.replace(/class="badge-status/g, 'style="margin-right: 4px; margin-bottom: 2px;" class="badge-status')).join("");
+  }
 
   function renderSearchResults(patients) {
     searchCountBadge.textContent = `${patients.length} 条记录`;
@@ -1660,20 +1735,11 @@ function startApp() {
 
       const sitesStr = Array.isArray(p.biopsy_sites) ? p.biopsy_sites.join("；") : (p.biopsy_sites || "-");
 
-      // Status badges
-      let statusHtml = renderReviewStatusBadges(p);
-      if (statusHtml) statusHtml = statusHtml.replace(/class="badge-status/g, 'style="margin-right: 4px;" class="badge-status');
-
-      if (p.archived === 1) {
-        statusHtml += `<span class="badge-status badge-archived">已归档</span>`;
-      } else if (p.archived === 2) {
-        statusHtml += `<span class="badge-status badge-rearchive">需重新归档</span>`;
-      } else if (!statusHtml) {
-        statusHtml = `<span style="color: var(--text-muted); font-size: 11px;">未归档</span>`;
-      }
+      // Status badges (covering primary progress, review/recut, IHC progress, and external Word mod)
+      let statusHtml = renderSearchRowStatusBadges(p);
       const hasExtMod = !!(p.external_modified || p.ihc_external_modified);
       if (hasExtMod) {
-        statusHtml += ` <span class="badge-status badge-external-mod" title="检测到磁盘 Word 已在外部修改">⚠️ Word已外改</span>`;
+        statusHtml += `<span class="badge-status badge-external-mod" style="margin-right: 4px; margin-bottom: 2px;" title="检测到磁盘 Word 已在外部修改">⚠️ Word已外改</span>`;
       }
       const extModFiles = []
         .concat(Array.isArray(p.external_modified_files) ? p.external_modified_files : [])

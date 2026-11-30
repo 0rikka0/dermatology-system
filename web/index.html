@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>皮肤病理报告系统</title>
-  <link rel="stylesheet" href="css/style.css?v=2.8">
+  <link rel="stylesheet" href="css/style.css?v=2.9">
   <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🔬</text></svg>">
 </head>
 <body>
@@ -1330,53 +1330,41 @@
             🔄 刷新列表
           </button>
         </div>
-        <div class="card-body">
+        <div class="card-body search-bar-body">
           <form id="search-form">
-            <!-- Row 1: Date Ranges & Quick Buttons -->
-            <div class="search-filter-row" style="display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; margin-bottom: 10px; padding-bottom: 10px; border-bottom: 1px dashed var(--border-color);">
-              <div class="form-group" style="min-width: 150px;">
-                <label class="form-label">报告日期 (起始)</label>
-                <input type="date" id="search-report-start-date" class="form-control">
-              </div>
-              <div class="form-group" style="min-width: 150px;">
-                <label class="form-label">报告日期 (结束)</label>
-                <input type="date" id="search-report-end-date" class="form-control">
-              </div>
-              <div class="form-group" style="margin-bottom: 2px;">
-                <label class="form-label" style="visibility: hidden;">快捷</label>
-                <div class="date-quick-btns" style="display: flex; gap: 6px;">
+            <!-- Row 1: Compact 2-Column Date Ranges -->
+            <div class="search-dates-compact-row">
+              <div class="search-date-group">
+                <span class="search-date-label">报告日期</span>
+                <input type="date" id="search-report-start-date" class="form-control search-date-input" title="报告日期 (起始)">
+                <span class="search-date-sep">~</span>
+                <input type="date" id="search-report-end-date" class="form-control search-date-input" title="报告日期 (结束)">
+                <div class="date-quick-btns">
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-search-report-today">今日</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-search-report-week">本周</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-search-report-month">本月</button>
-                  <button type="button" class="btn btn-secondary btn-sm" id="btn-search-report-all">全部时间</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-search-report-all">全部</button>
                 </div>
               </div>
-            </div>
 
-            <div class="search-filter-row" style="display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; margin-bottom: 12px; padding-bottom: 12px; border-bottom: 1px dashed var(--border-color);">
-              <div class="form-group" style="min-width: 150px;">
-                <label class="form-label">送检日期 (起始)</label>
-                <input type="date" id="search-start-date" class="form-control">
-              </div>
-              <div class="form-group" style="min-width: 150px;">
-                <label class="form-label">送检日期 (结束)</label>
-                <input type="date" id="search-end-date" class="form-control">
-              </div>
-              <div class="form-group" style="margin-bottom: 2px;">
-                <label class="form-label" style="visibility: hidden;">快捷</label>
-                <div class="date-quick-btns" style="display: flex; gap: 6px;">
+              <div class="search-date-group">
+                <span class="search-date-label">送检日期</span>
+                <input type="date" id="search-start-date" class="form-control search-date-input" title="送检日期 (起始)">
+                <span class="search-date-sep">~</span>
+                <input type="date" id="search-end-date" class="form-control search-date-input" title="送检日期 (结束)">
+                <div class="date-quick-btns">
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-search-date-today">今日</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-search-date-week">本周</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btn-search-date-month">本月</button>
-                  <button type="button" class="btn btn-secondary btn-sm" id="btn-search-date-all">全部时间</button>
+                  <button type="button" class="btn btn-secondary btn-sm" id="btn-search-date-all">全部</button>
                 </div>
               </div>
             </div>
 
-            <!-- Row 2: Status & Prefix & Text Filters -->
-            <div class="search-grid">
+            <!-- Row 2: Multi-Column Text & Prefix Inputs (incl. Pathology Diagnosis) -->
+            <div class="search-inputs-grid">
               <div class="form-group">
-                <label class="form-label">病理号前缀</label>
+                <label class="form-label" for="search-prefix">病理号前缀</label>
                 <select id="search-prefix" class="form-control">
                   <option value="ALL">所有前缀 (全部)</option>
                   <option value="NONE">普通 (无前缀)</option>
@@ -1387,57 +1375,101 @@
               </div>
 
               <div class="form-group">
-                <label class="form-label">归档状态</label>
-                <select id="search-archived" class="form-control">
-                  <option value="ALL">所有归档状态</option>
-                  <option value="0">未归档 (0)</option>
-                  <option value="1">已归档 (1)</option>
-                  <option value="2">需重新归档 (2)</option>
-                </select>
-              </div>
-
-              <div class="form-group">
-                <label class="form-label">审核状态</label>
-                <select id="search-review-status" class="form-control">
-                  <option value="ALL">所有审核状态</option>
-                  <option value="无需审核">普通 (无需审核)</option>
-                  <option value="待审核">待审核</option>
-                  <option value="免疫组化">免疫组化</option>
-                  <option value="重切">重切</option>
-                  <option value="完成审核">完成审核</option>
-                </select>
-              </div>
-
-              <div class="form-group">
-                <label class="form-label">姓名</label>
+                <label class="form-label" for="search-name">姓名</label>
                 <input type="text" id="search-name" class="form-control" placeholder="患者姓名">
               </div>
 
               <div class="form-group">
-                <label class="form-label">病理号</label>
+                <label class="form-label" for="search-pathology-no">病理号</label>
                 <input type="text" id="search-pathology-no" class="form-control" placeholder="完整或部分病理号">
               </div>
 
               <div class="form-group">
-                <label class="form-label">住院号</label>
+                <label class="form-label" for="search-inpatient-no">住院号</label>
                 <input type="text" id="search-inpatient-no" class="form-control" placeholder="住院号">
               </div>
 
               <div class="form-group">
-                <label class="form-label">门诊号</label>
+                <label class="form-label" for="search-outpatient-no">门诊号</label>
                 <input type="text" id="search-outpatient-no" class="form-control" placeholder="门诊号">
               </div>
 
               <div class="form-group">
-                <label class="form-label">综合关键词</label>
-                <input type="text" id="search-keyword" class="form-control" placeholder="临床/镜下/部位等">
+                <label class="form-label" for="search-pathology-diag">病理诊断</label>
+                <input type="text" id="search-pathology-diag" class="form-control" placeholder="原报告或组化诊断">
               </div>
 
-              <div style="display: flex; gap: 8px; align-items: flex-end; margin-bottom: 2px;">
+              <div class="form-group">
+                <label class="form-label" for="search-keyword">综合关键词</label>
+                <input type="text" id="search-keyword" class="form-control" placeholder="临床/镜下/部位等">
+              </div>
+            </div>
+
+            <!-- Row 3: 4-Axis Orthogonal Status Filters + Query Actions -->
+            <div class="search-status-actions-row">
+              <div class="search-status-grid">
+                <div class="form-group">
+                  <label class="form-label" for="search-progress">主报告进度</label>
+                  <select id="search-progress" class="form-control" title="按原报告制作保存与归档状态筛选">
+                    <option value="ALL" selected>全部主进度 (所有患者)</option>
+                    <option value="UNSAVED">未制作保存 (仅录入初稿)</option>
+                    <option value="SAVED_UNARCHIVED">已保存未归档</option>
+                    <option value="REARCHIVE">需重新归档 (2)</option>
+                    <option value="UNARCHIVED_ALL">所有未正式归档 (未制/已存/重归)</option>
+                    <option value="ARCHIVED">已归档 (1)</option>
+                  </select>
+                </div>
+
+                <div class="form-group">
+                  <label class="form-label" for="search-review-status">审核 / 重切流转</label>
+                  <select id="search-review-status" class="form-control" title="支持单选、共存及完审来源精准筛选">
+                    <option value="ALL" selected>全部审核状态 (所有患者)</option>
+                    <option value="NORMAL">普通 (无待审/重切/已制作)</option>
+                    <option value="PENDING_OR_RECUT">待审核或待重切 (未完审)</option>
+                    <option value="PENDING">含待审核 (可兼重切)</option>
+                    <option value="RECUT">含待重切 (可兼待审核)</option>
+                    <option value="PENDING_ONLY">仅待审核 (不含重切)</option>
+                    <option value="RECUT_ONLY">仅待重切 (不含待审核)</option>
+                    <option value="PENDING_AND_RECUT">同时待审核且重切 (共存)</option>
+                    <option value="APPROVED">已完成审核 (全部)</option>
+                    <option value="APPROVED_FROM_PENDING">已完成审核 (原待审核)</option>
+                    <option value="APPROVED_FROM_RECUT">已完成审核 (原待重切)</option>
+                  </select>
+                </div>
+
+                <div class="form-group">
+                  <label class="form-label" for="search-ihc-status">免疫组化 (IHC)</label>
+                  <select id="search-ihc-status" class="form-control" title="可与主报告进度、审核/重切交叉组合筛选">
+                    <option value="ALL" selected>全部组化状态 (所有患者)</option>
+                    <option value="NONE">无需免疫组化</option>
+                    <option value="ANY">所有免疫组化相关</option>
+                    <option value="NOT_CREATED">需组化 · 未创建报告</option>
+                    <option value="CREATED_UNSAVED">组化 · 已创建未保存</option>
+                    <option value="SAVED_UNARCHIVED">组化 · 已保存未归档</option>
+                    <option value="REARCHIVE">组化 · 需重新归档</option>
+                    <option value="CREATED_UNARCHIVED">组化 · 已创建未正式归档(全)</option>
+                    <option value="ARCHIVED">组化 · 已归档</option>
+                  </select>
+                </div>
+
+                <div class="form-group">
+                  <label class="form-label" for="search-ext-mod">外部 Word 状态</label>
+                  <select id="search-ext-mod" class="form-control" title="检测磁盘 Word 是否发生外部修改">
+                    <option value="ALL" selected>全部文件状态 (所有患者)</option>
+                    <option value="ANY">存在任意 Word 外改</option>
+                    <option value="NORMAL">主/审核 Word 已外改</option>
+                    <option value="IHC">免疫组化 Word 已外改</option>
+                    <option value="BOTH">主报告与组化均已外改</option>
+                    <option value="NONE">无外部 Word 修改</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="search-action-btns">
                 <button type="submit" class="btn btn-primary" id="btn-do-search">
                   🔍 综合查询
                 </button>
-                <button type="button" class="btn btn-secondary" id="btn-reset-search" title="清空全部条件并重置为全部数据">
+                <button type="button" class="btn btn-secondary" id="btn-reset-search" title="清空全部条件并重置为所有患者">
                   🔄 取消所有筛选
                 </button>
               </div>
@@ -1765,6 +1797,6 @@
   <div class="toast-container" id="toast-container"></div>
 
   <!-- Main JavaScript Logic -->
-  <script src="js/app.js?v=2.14"></script>
+  <script src="js/app.js?v=2.15"></script>
 </body>
 </html>

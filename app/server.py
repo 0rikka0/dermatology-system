@@ -1113,22 +1113,39 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
             if not cfg.get("initialized"):
                 self.send_json({"success": True, "patients": []})
                 return
+            ext_mod = str(query.get("ext_mod", ["ALL"])[0] or "ALL").strip().upper()
+            is_ext_filtered = ext_mod not in ("", "ALL", "所有")
             query_params = {
                 "start_date": query.get("start_date", [""])[0],
                 "end_date": query.get("end_date", [""])[0],
                 "report_start_date": query.get("report_start_date", [""])[0],
                 "report_end_date": query.get("report_end_date", [""])[0],
                 "prefix": query.get("prefix", ["ALL"])[0],
+                "progress": query.get("progress", ["ALL"])[0],
                 "archived": query.get("archived", ["ALL"])[0],
                 "review_status": query.get("review_status", ["ALL"])[0],
+                "ihc_status": query.get("ihc_status", ["ALL"])[0],
+                "pathology_diag": query.get("pathology_diag", [""])[0],
                 "keyword": query.get("keyword", [""])[0],
                 "name": query.get("name", [""])[0],
                 "pathology_no": query.get("pathology_no", [""])[0],
                 "inpatient_no": query.get("inpatient_no", [""])[0],
                 "outpatient_no": query.get("outpatient_no", [""])[0]
             }
-            results = search_patients(db_path, query_params)
+            results = search_patients(db_path, query_params, limit=None if is_ext_filtered else 300)
             results = _attach_sync_flags_list(work_dir, db_path, results)
+            if is_ext_filtered:
+                if ext_mod == "ANY":
+                    results = [p for p in results if p.get("external_modified") or p.get("ihc_external_modified")]
+                elif ext_mod == "NORMAL":
+                    results = [p for p in results if p.get("external_modified")]
+                elif ext_mod == "IHC":
+                    results = [p for p in results if p.get("ihc_external_modified")]
+                elif ext_mod == "BOTH":
+                    results = [p for p in results if p.get("external_modified") and p.get("ihc_external_modified")]
+                elif ext_mod == "NONE":
+                    results = [p for p in results if not (p.get("external_modified") or p.get("ihc_external_modified"))]
+                results = results[:300]
             self.send_json({"success": True, "patients": results, "count": len(results)})
             return
 
