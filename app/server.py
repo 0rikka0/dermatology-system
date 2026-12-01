@@ -33,6 +33,7 @@ from app.path_manager import (
     ensure_workspace_structure,
     get_database_path,
     get_patient_word_path,
+    get_output_report_dir,
     get_final_report_path,
     get_patient_photo_dir,
     ensure_patient_photo_dir,
@@ -2617,49 +2618,162 @@ class PathologyRequestHandler(SimpleHTTPRequestHandler):
                 })
             return
 
-        # 17. Batch Print Page 1 of Reports in Output List (Requirement 3.1 & Print Requirement 1)
+        # 17. Batch Print Page 1 of Reports in Output List (v8.1 strict draft-output source + ext-mod/missing abort)
         if path == "/api/output/batch_print":
-            p_nos = body.get("pathology_nos", [])
-            report_type = body.get("report_type", "")
+            if not cfg.get("initialized"):
+                self.send_error_json("系统尚未初始化工作目录")
+                return
+
+            raw_p_nos = body.get("pathology_nos", [])
+            p_nos = list(dict.fromkeys(str(x).strip().upper() for x in (raw_p_nos or []) if str(x).strip()))
+            report_type = str(body.get("report_type", "") or "").strip().lower()
             if not p_nos:
                 self.send_error_json("未指定需要打印的报告病理号")
                 return
 
-            doc_map = []
-            missing_nos = []
-            for p_no in p_nos:
-                patient = get_patient(db_path, p_no)
-                if not patient:
-                    missing_nos.append(p_no)
-                    continue
-                if report_type == "ihc":
-                    ihc = get_ihc_report(db_path, p_no)
-                    word_p = (ihc or {}).get("archive_file", "")
-                    if not word_p or not os.path.exists(word_p):
-                        word_p = find_patient_ihc_archive_path(work_dir, p_no, patient["name"])
-                    if not word_p or not os.path.exists(word_p):
-                        word_p = (ihc or {}).get("ihc_doc_path", "")
-                else:
-                    word_p = patient.get("final_report_path")
-                    if not word_p or not os.path.exists(word_p):
-                        diag = patient.get("pathology_diag") or ""
-                        word_p = get_final_report_path(work_dir, p_no, patient["name"], diag)
-                    if not word_p or not os.path.exists(word_p):
-                        arch_p = patient.get("archive_dir")
-                        if arch_p and os.path.isfile(arch_p) and arch_p.lower().endswith(".docx") and not arch_p.endswith("_免疫组化报告.docx"):
-                            word_p = arch_p
-                    if not word_p or not os.path.exists(word_p):
-                        word_p = patient.get("word_path")
+            output_dir_norm = os.path.normcase(os.path.normpath(os.path.abspath(get_output_report_dir(work_dir))))
+            ihc_root_norm = os.path.normcase(os.path.normpath(os.path.abspath(os.path.join(work_dir, "特殊患者归档", "免疫组化"))))
 
-                if word_p and os.path.exists(word_p):
-                    doc_map.append((p_no, os.path.normpath(word_p)))
-                else:
-                    missing_nos.append(p_no)
+            def _is_docx_in_dir(cand_path, root_norm):
+                if not cand_path:
+                    return False
+                c_str = str(cand_path).strip()
+                if not c_str or not os.path.isfile(c_str) or not c_str.lower().endswith(".docx"):
+                    return False
+                c_norm = os.path.normcase(os.path.normpath(os.path.abspath(c_str)))
+                return c_norm.startswith(root_norm + os.sep)
+
+            dir_cache = build_work_dir_index(work_dir) if len(p_nos) > 1 else None
+            doc_map = []
+            ext_mod_items = []
+            missing_items = []
+
+            for p_no in p_nos:
+                with patient_write_lock(p_no):
+                    patient = get_patient(db_path, p_no)
+                    if not patient:
+                        missing_items.append({
+                            "pathology_no": p_no,
+                            "name": "",
+                            "reason": "数据库中未找到该患者记录",
+                        })
+                        continue
+
+                    ihc = get_ihc_report(db_path, p_no)
+                    sync_res = inspect_patient_doc_sync(work_dir, patient, ihc_data=ihc, dir_cache=dir_cache)
+
+                    if report_type == "ihc":
+                        if sync_res.get("ihc_external_modified"):
+                            matched_files = sync_res.get("ihc_modified_files") or []
+                            labels = list(dict.fromkeys(
+                                m.get("label") or m.get("role") or "免疫组化外部Word"
+                                for m in matched_files
+                            ))
+                            ext_mod_items.append({
+                                "pathology_no": p_no,
+                                "name": patient.get("name", ""),
+                                "labels": labels or ["免疫组化外部Word"],
+                                "modified_files": matched_files,
+                            })
+                        ihc_doc_p = str((ihc or {}).get("ihc_doc_path") or "").strip()
+                        if not ihc or int(ihc.get("ihc_created") or 0) != 1:
+                            missing_items.append({
+                                "pathology_no": p_no,
+                                "name": patient.get("name", ""),
+                                "reason": "尚未创建免疫组化报告",
+                            })
+                        elif int(ihc.get("ihc_saved") or 0) != 1:
+                            missing_items.append({
+                                "pathology_no": p_no,
+                                "name": patient.get("name", ""),
+                                "reason": "免疫组化报告尚未保存，无法打印",
+                            })
+                        elif _is_docx_in_dir(ihc_doc_p, ihc_root_norm):
+                            doc_map.append((p_no, os.path.normpath(ihc_doc_p)))
+                        else:
+                            missing_items.append({
+                                "pathology_no": p_no,
+                                "name": patient.get("name", ""),
+                                "reason": "未在【特殊患者归档\\免疫组化】中找到已保存的输出草稿（已禁止回退打印已归档或空白录入稿）",
+                            })
+                    else:
+                        if sync_res.get("external_modified"):
+                            matched_files = sync_res.get("modified_files") or []
+                            labels = list(dict.fromkeys(
+                                m.get("label") or m.get("role") or "外部Word"
+                                for m in matched_files
+                            ))
+                            ext_mod_items.append({
+                                "pathology_no": p_no,
+                                "name": patient.get("name", ""),
+                                "labels": labels or ["外部Word"],
+                                "modified_files": matched_files,
+                            })
+
+                        cand1 = str(patient.get("final_report_path") or "").strip()
+                        word_p = ""
+                        if _is_docx_in_dir(cand1, output_dir_norm):
+                            word_p = cand1
+                        else:
+                            diag = patient.get("pathology_diag") or ""
+                            cand2 = get_final_report_path(work_dir, p_no, patient["name"], diag)
+                            if _is_docx_in_dir(cand2, output_dir_norm):
+                                word_p = cand2
+
+                        if word_p:
+                            doc_map.append((p_no, os.path.normpath(word_p)))
+                        else:
+                            missing_items.append({
+                                "pathology_no": p_no,
+                                "name": patient.get("name", ""),
+                                "reason": "未在【未归档报告\\病理报告输出】中找到已保存的输出报告（已禁止回退打印已归档或空白录入稿）",
+                            })
+
+            if ext_mod_items:
+                lines = [
+                    f"• {it['pathology_no']}（{it['name']}）：{'、'.join(it['labels'])}"
+                    for it in ext_mod_items[:10]
+                ]
+                if len(ext_mod_items) > 10:
+                    lines.append(f"……等共 {len(ext_mod_items)} 份报告")
+                self.send_json({
+                    "success": False,
+                    "code": "PRINT_EXTERNAL_MODIFIED_BLOCKED",
+                    "blocked_count": len(ext_mod_items),
+                    "blocked_patients": ext_mod_items,
+                    "error": (
+                        f"检测到待打印列表中有 {len(ext_mod_items)} 份报告存在外部 Word 修改（尚未同步），已中止本次打印：\n\n"
+                        + "\n".join(lines)
+                        + "\n\n请先前往对应工作区或【病历综合查询】完成外部修改同步后再执行打印！"
+                    ),
+                }, status=409)
+                return
+
+            if missing_items:
+                dir_hint = "特殊患者归档\\免疫组化" if report_type == "ihc" else "未归档报告\\病理报告输出"
+                lines = [
+                    f"• {it['pathology_no']}（{it['name'] or '未知患者'}）：{it['reason']}"
+                    for it in missing_items[:10]
+                ]
+                if len(missing_items) > 10:
+                    lines.append(f"……等共 {len(missing_items)} 份报告")
+                self.send_json({
+                    "success": False,
+                    "code": "PRINT_SOURCE_MISSING",
+                    "missing_count": len(missing_items),
+                    "missing_patients": missing_items,
+                    "error": (
+                        f"待打印列表中有 {len(missing_items)} 份报告未在【{dir_hint}】中找到有效的已保存输出报告，已中止本次打印（已移除空白录入稿与归档副本兜底）：\n\n"
+                        + "\n".join(lines)
+                        + "\n\n若曾手工重命名、移动或删除输出文件，请先回对应工作区重新保存或在【病历综合查询】中同步后再打印！"
+                    ),
+                }, status=400)
+                return
 
             printed_paths, failed_paths, print_err = print_word_documents([wp for _, wp in doc_map], page1_only=True)
             printed_set = {os.path.normcase(p) for p in printed_paths}
             printed_list = [p_no for p_no, wp in doc_map if os.path.normcase(wp) in printed_set]
-            failed_list = [p_no for p_no, wp in doc_map if os.path.normcase(wp) not in printed_set] + missing_nos
+            failed_list = [p_no for p_no, wp in doc_map if os.path.normcase(wp) not in printed_set]
 
             direct_ok = (len(printed_list) > 0 and len(failed_list) == 0)
             self.send_json({

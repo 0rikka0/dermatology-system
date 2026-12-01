@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-皮肤病理报告系统 - 快速入门操作手册 PDF 生成脚本 (v8.0 标准 SOP 版)
+皮肤病理报告系统 - 快速入门操作手册 PDF 生成脚本 (v8.1 标准 SOP 版)
 定位：纯临床实操标准作业程序 (SOP)，聚焦“需要做什么、怎么做、不能做什么”，
       语言通俗简练，配系统流程图与脱敏 WebUI 实景标注截图。
 """
@@ -288,7 +288,7 @@ def _page_footer(canvas, doc):
     canvas.saveState()
     canvas.setFont("YaHei", 8)
     canvas.setFillColor(GRAY_TEXT)
-    canvas.drawString(18 * mm, 10 * mm, "皮肤病理报告系统 v8.0｜标准操作手册 (SOP)")
+    canvas.drawString(18 * mm, 10 * mm, "皮肤病理报告系统 v8.1｜标准操作手册 (SOP)")
     canvas.drawRightString(A4[0] - 18 * mm, 10 * mm, f"第 {doc.page} 页")
     canvas.restoreState()
 
@@ -308,7 +308,7 @@ def build_manual_pdf(pdf_path, screenshots_dir=None):
         rightMargin=18 * mm,
         topMargin=14 * mm,
         bottomMargin=16 * mm,
-        title="皮肤病理报告系统 快速入门操作手册 (SOP v8.0)",
+        title="皮肤病理报告系统 快速入门操作手册 (SOP v8.1)",
     )
     st = _styles()
     story = []
@@ -317,7 +317,7 @@ def build_manual_pdf(pdf_path, screenshots_dir=None):
     banner = Table(
         [
             [Paragraph("皮肤病理报告系统 · 快速入门操作手册", st["title"])],
-            [Paragraph("版本：v8.0 标准操作指南 (SOP)｜极简上手·一看就会·直接照做", st["subtitle"])],
+            [Paragraph("版本：v8.1 标准操作指南 (SOP)｜极简上手·一看就会·直接照做", st["subtitle"])],
         ],
         colWidths=[174 * mm],
     )
@@ -499,9 +499,9 @@ def build_manual_pdf(pdf_path, screenshots_dir=None):
             "<b>⑥ 查历史、病理诊断检索与四维全态筛选：</b>切到「<b>病历综合查询</b>」（默认展示全部患者），支持独立【<b>病理诊断</b>】检索框及「<b>报告进度 × 审核流转 × 免疫组化 × 外部Word</b>」四维正交组合筛选；点右上【<b>刷新列表</b>】重检外部 Word 修改，点高亮【<b>目录</b>】可黄标定位具体外改文件夹，调整状态点【<b>修改状态</b>】。"
         ),
         do_not=(
+            "• <b>不要</b>在待打印列表存在「Word已外改」、网页未保存修改或输出文件被删除/手改名时强行打印——三栏均严格读取对应输出草稿，发现异常将自动中止打印并弹窗提示先同步或重新保存。<br/>"
             "• <b>不要</b>混淆组化列表的「组化生成日期（创建副本时间）」与组化界面手动修改的「报告日期（Word 内日期）」。<br/>"
-            "• <b>不要</b>连续狂点【批量打印】，先确认默认打印机联机有纸，点一次后依次出纸即可。<br/>"
-            "• <b>不要</b>手拖 Word 底部医生签名栏前面的空格，系统已用精确定位保证单行右对齐、不折行。"
+            "• <b>不要</b>连续狂点【批量打印】，也不要手拖 Word 底部签名栏前的空格。"
         ),
     ))
     _add_screenshot(story, st, screenshots_dir, "shot5_output.png", "附图 5：报告输出三列表（默认今日已归档，新增完成审核日/组化生成日、重归档开关与列表全打印）", max_h_mm=104)

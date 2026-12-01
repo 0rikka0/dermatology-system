@@ -7,6 +7,7 @@ function startApp() {
     todayPatients: [],
     selectedPatient: null,
     isEditMode: false,
+    entryHasUnsavedChanges: false,
     isSubmittingPatient: false,
     imageCount: 1,
     checkNoTimer: null,
@@ -1113,8 +1114,20 @@ function startApp() {
     btn.addEventListener("click", () => {
       const currentValues = getBiopsySiteValues();
       setImageCount(parseInt(btn.dataset.count, 10), currentValues);
+      if (state.isEditMode) {
+        state.entryHasUnsavedChanges = true;
+      }
     });
   });
+
+  if (patientForm) {
+    patientForm.addEventListener("input", () => {
+      if (state.isEditMode) state.entryHasUnsavedChanges = true;
+    });
+    patientForm.addEventListener("change", () => {
+      if (state.isEditMode) state.entryHasUnsavedChanges = true;
+    });
+  }
 
   function renderDynamicBiopsySites(count, values = []) {
     dynamicSitesWrapper.innerHTML = "";
@@ -1284,6 +1297,7 @@ function startApp() {
     const targetDate = opts.inheritSubDate || getTodayDateStr();
 
     patientForm.reset();
+    state.entryHasUnsavedChanges = false;
     editOldPathologyNoInput.value = "";
     pathologyPrefix.value = targetPrefix;
     if (patientAgeUnitSelect) patientAgeUnitSelect.value = "岁";
@@ -1327,11 +1341,13 @@ function startApp() {
     setImageCount(count, patient.biopsy_sites || []);
 
     validatePathologyNo();
+    state.entryHasUnsavedChanges = false;
     patientForm.scrollIntoView({ behavior: "smooth" });
   }
 
   function exitEditMode() {
     state.isEditMode = false;
+    state.entryHasUnsavedChanges = false;
     formModeTitle.textContent = "📝 患者信息录入";
     btnSubmitText.textContent = "保存并生成病理报告";
     editCancelBtnBox.style.display = "none";
@@ -5096,6 +5112,114 @@ function startApp() {
     return loadOutputPatientsGroup(getOutputGroupConfig("ihc"));
   }
 
+  // v8.1: Guard before Report Output printing (single or batch)
+  // Blocks print with native JS alert if any target patient has unsaved web edits,
+  // an in-flight save, or external Word modifications.
+  function collectUnsavedItemsForPrint(targetPatients, reportType) {
+    const isIhc = (reportType === "ihc");
+    const targetMap = new Map();
+    (targetPatients || []).forEach(p => {
+      if (p && p.pathology_no) {
+        targetMap.set(String(p.pathology_no).trim().toUpperCase(), p);
+      }
+    });
+    const issues = [];
+    const seen = new Set();
+    const pushIssue = (pNo, name, reason) => {
+      const key = `${pNo}::${reason}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      issues.push({ pathology_no: pNo, name: name || "", reason });
+    };
+
+    if (isIhc) {
+      if (ihcState && ihcState.selectedPatient && ihcState.hasUnsavedChanges) {
+        const pNo = String(ihcState.selectedPatient.pathology_no || "").trim().toUpperCase();
+        if (targetMap.has(pNo)) {
+          pushIssue(pNo, targetMap.get(pNo).name || ihcState.selectedPatient.name, "【免疫组化】存在网页未保存修改");
+        }
+      }
+    } else {
+      if (makingState && makingState.selectedPatient && makingState.hasUnsavedChanges) {
+        const pNo = String(makingState.selectedPatient.pathology_no || "").trim().toUpperCase();
+        if (targetMap.has(pNo)) {
+          pushIssue(pNo, targetMap.get(pNo).name || makingState.selectedPatient.name, "【报告制作】存在网页未保存修改");
+        }
+      }
+      if (reviewState && reviewState.selectedPatient && reviewState.hasUnsavedChanges) {
+        const pNo = String(reviewState.selectedPatient.pathology_no || "").trim().toUpperCase();
+        if (targetMap.has(pNo)) {
+          pushIssue(pNo, targetMap.get(pNo).name || reviewState.selectedPatient.name, "【报告审核】存在网页未保存修改");
+        }
+      }
+    }
+
+    if (state.isEditMode && state.entryHasUnsavedChanges && editOldPathologyNoInput) {
+      const editOldNo = String(editOldPathologyNoInput.value || "").trim().toUpperCase();
+      const editCurNo = String(pathologyNoInput ? pathologyNoInput.value : "").trim().toUpperCase();
+      [editOldNo, editCurNo].forEach(candNo => {
+        if (candNo && targetMap.has(candNo)) {
+          pushIssue(candNo, targetMap.get(candNo).name, "【患者信息录入】存在网页未保存修改");
+        }
+      });
+    }
+
+    const savePrefix = isIhc ? "ihc:" : "normal:";
+    targetMap.forEach((p, pNo) => {
+      if (inFlightSaves.has(savePrefix + pNo)) {
+        pushIssue(pNo, p.name, isIhc ? "该免疫组化报告正在保存中尚未落盘" : "该报告正在保存中尚未落盘");
+      }
+    });
+
+    return issues;
+  }
+
+  function guardOutputPrintBeforeSend(targetPatients, reportType) {
+    const isIhc = (reportType === "ihc");
+    const unsavedIssues = collectUnsavedItemsForPrint(targetPatients, reportType);
+    if (unsavedIssues.length > 0) {
+      const lines = unsavedIssues.slice(0, 10).map(it => `• ${it.pathology_no}（${it.name || "未知患者"}）：${it.reason}`);
+      if (unsavedIssues.length > 10) {
+        lines.push(`……等共 ${unsavedIssues.length} 项未保存内容`);
+      }
+      alertError(
+        `检测到待打印列表中存在网页未保存内容，已中止本次打印：\n\n` +
+        `${lines.join("\n")}\n\n` +
+        `请先返回对应工作区点击保存后再执行打印！`
+      );
+      return false;
+    }
+
+    const extIssues = [];
+    (targetPatients || []).forEach(p => {
+      if (!p) return;
+      const isExt = isIhc ? !!p.ihc_external_modified : !!p.external_modified;
+      if (isExt) {
+        const files = isIhc ? (p.ihc_external_modified_files || []) : (p.external_modified_files || []);
+        const labels = Array.from(new Set(files.map(f => f.label || f.role || "外部Word").filter(Boolean)));
+        extIssues.push({
+          pathology_no: p.pathology_no,
+          name: p.name || "",
+          labels: labels.length ? labels.join("、") : (isIhc ? "免疫组化外部Word" : "外部Word")
+        });
+      }
+    });
+    if (extIssues.length > 0) {
+      const lines = extIssues.slice(0, 10).map(it => `• ${it.pathology_no}（${it.name}）：${it.labels}`);
+      if (extIssues.length > 10) {
+        lines.push(`……等共 ${extIssues.length} 份报告`);
+      }
+      alertError(
+        `检测到待打印列表中有 ${extIssues.length} 份报告存在外部 Word 修改（尚未同步），已中止本次打印：\n\n` +
+        `${lines.join("\n")}\n\n` +
+        `请先前往对应工作区或【病历综合查询】完成外部修改同步后再执行打印！`
+      );
+      return false;
+    }
+
+    return true;
+  }
+
   // Render items in Output list
   function renderOutputList(container, patients, reportType = "regular") {
     const isSpecial = (reportType === "special" || reportType === true);
@@ -5206,10 +5330,10 @@ function startApp() {
         }
       });
 
-      // 4. Print Page 1
+      // 4. Print Page 1 (v8.1: strict draft-output + abort on unsaved/external-mod/missing)
       card.querySelector(".btn-out-print").addEventListener("click", async () => {
-        if (hasOutExtMod) {
-          await resolveExternalSyncForPatient(p, isIhc ? "ihc" : "normal", false);
+        if (!guardOutputPrintBeforeSend([p], reportType)) {
+          return;
         }
         const btnPrint = card.querySelector(".btn-out-print");
         btnPrint.disabled = true;
@@ -5228,7 +5352,12 @@ function startApp() {
               alertError(data.message || "Word打印失败，请检查Word及默认打印机");
             }
           } else {
-            alertError("打印失败：" + (data.error || "未知错误"));
+            alertError(data.error || data.message || "打印失败：未知错误");
+            if (data.code === "PRINT_EXTERNAL_MODIFIED_BLOCKED") {
+              if (isSpecial) loadOutputSpecialPatients();
+              else if (isIhc) loadOutputIhcPatients();
+              else loadOutputRegularPatients();
+            }
           }
         } catch (err) {
           alertError("打印请求异常：" + err.message);
@@ -5399,6 +5528,9 @@ function startApp() {
         alertError(emptyMsg);
         return;
       }
+      if (!guardOutputPrintBeforeSend(targetList, groupCfg.type)) {
+        return;
+      }
       if (!confirm(`检测到当前筛选列表共有 ${targetList.length} 份${confirmLabel}，确定要全部调用Word打印（仅打印第1页）吗？`)) {
         return;
       }
@@ -5413,7 +5545,10 @@ function startApp() {
       if (printData.success && printData.direct_printed) {
         showToast(printData.message, "success");
       } else {
-        alertError(printData.message || ("批量打印异常：" + (printData.error || "部分或全部打印失败")));
+        alertError(printData.error || printData.message || "批量打印异常：部分或全部打印失败");
+        if (printData.code === "PRINT_EXTERNAL_MODIFIED_BLOCKED") {
+          loadOutputPatientsGroup(groupCfg);
+        }
       }
     } catch (err) {
       alertError("批量打印请求失败：" + err.message);
